@@ -6,6 +6,15 @@ def test_health(client):
     assert client.get("/api/health").json()["status"] == "ok"
 
 
+def test_root_index_not_404(client):
+    # Visiting the API port in a browser should explain itself, not 404.
+    r = client.get("/")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["health"] == "/api/health"
+
+
 def test_auth_required(client):
     assert client.get("/api/equipment").status_code in (401, 403)
 

@@ -125,6 +125,18 @@ def record_history(db, user_id, target_type, target_id):
 
 
 # ---------------------------------------------------------------- health/auth
+@app.get("/")
+def root():
+    """Friendly service index so visiting the API port doesn't look like an error.
+
+    The website itself is served by the frontend on port 3000; this API only
+    exposes JSON under /api/* (plus interactive docs at /docs).
+    """
+    return {"service": "LabGuide AI API", "status": "ok",
+            "message": "This is the backend API only. Open the website on port 3000.",
+            "health": "/api/health", "docs": "/docs"}
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok", "service": "labguide-api",
