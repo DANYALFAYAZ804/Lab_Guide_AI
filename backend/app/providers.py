@@ -84,31 +84,53 @@ def tts_status() -> dict:
     except Exception:
         installed = False
     usable = enabled and installed
-    reason = ("edge-tts enabled" if usable else
-              "edge-tts not enabled (set ENABLE_EDGE_TTS=1 after pilot; needs requirements-optional.txt)"
-              if not installed else "ENABLE_EDGE_TTS != 1")
+    if usable:
+        reason = "edge-tts enabled"
+    else:
+        missing = []
+        if not installed:
+            missing.append("edge-tts not installed (requirements-optional.txt)")
+        if not enabled:
+            missing.append("ENABLE_EDGE_TTS != 1 (set after the voice pilot, docs/12)")
+        reason = "; ".join(missing)
     return {"usable": usable, "installed": installed, "reason": reason,
             "browser_fallback": "window.speechSynthesis in the web UI"}
 
 
-def synthesize_tts(text: str, language: str, out_path: str) -> dict:
-    """Optional free Edge neural TTS (requirements-optional.txt). Urdu voice:
-    ur-PK-AsadNeural / ur-PK-UzmaNeural; Roman Urdu has no native voice - the
-    adapter would read Roman text with an English voice, so callers must label it."""
-    st = tts_status()
-    if not st["usable"]:
-        return {"ok": False, "reason": st["reason"]}
+# Default Edge voices. Urdu: ur-PK-AsadNeural (alt ur-PK-UzmaNeural). Roman
+# Urdu has NO native voice - it is read with an English voice and labelled.
+_TTS_VOICE_DEFAULTS = {"ur": "ur-PK-AsadNeural", "roman-ur": "en-US-ChristopherNeural",
+                       "en": "en-US-ChristopherNeural"}
+_TTS_VOICE_ENV = {"ur": "TTS_VOICE_UR", "roman-ur": "TTS_VOICE_ROMAN_UR", "en": "TTS_VOICE_EN"}
+
+
+def tts_voice_for(language: str) -> str:
+    """Configured voice for a language (env override wins; used by the pilot)."""
+    lang = language if language in _TTS_VOICE_DEFAULTS else "en"
+    return _env(_TTS_VOICE_ENV[lang]) or _TTS_VOICE_DEFAULTS[lang]
+
+
+def _edge_synthesize(text: str, voice: str, out_path: str) -> dict:
+    """Direct Edge synthesis (no production gate). OPERATOR/PILOT USE ONLY -
+    the serving path must go through synthesize_tts() and its gate."""
     import asyncio
     import edge_tts
-    voices = {"ur": "ur-PK-AsadNeural", "roman-ur": "en-US-ChristopherNeural", "en": "en-US-ChristopherNeural"}
     async def _run():
-        comm = edge_tts.Communicate(text, voices.get(language, voices["en"]))
+        comm = edge_tts.Communicate(text, voice)
         await comm.save(out_path)
     try:
         asyncio.run(_run())
-        return {"ok": True, "path": out_path, "voice": voices.get(language, voices["en"])}
+        return {"ok": True, "path": out_path, "voice": voice}
     except Exception as e:
-        return {"ok": False, "reason": f"TTS failed: {type(e).__name__}"}
+        return {"ok": False, "reason": f"TTS failed: {type(e).__name__}: {e}"[:300]}
+
+
+def synthesize_tts(text: str, language: str, out_path: str) -> dict:
+    """Optional free Edge neural TTS (requirements-optional.txt), production-gated."""
+    st = tts_status()
+    if not st["usable"]:
+        return {"ok": False, "reason": st["reason"]}
+    return _edge_synthesize(text, tts_voice_for(language), out_path)
 
 
 # ---------------------------------------------------------------- rendering / storage

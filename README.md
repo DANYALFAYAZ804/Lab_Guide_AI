@@ -20,7 +20,11 @@ blocked in backend logic and by a database unique index).
   (LLM/TTS/render — used only when configured **and** pilot-verified), and the Phase-6 website-QA system
   (live audit runner, 0–100 scoring, findings → fix → verify). Honest implemented-vs-external-gated map:
   [`docs/10-BUILD-STATUS.md`](docs/10-BUILD-STATUS.md).
-  - Backend tests: **38 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites + 5 renderer tests).
+  - Backend tests: **45 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites + 5 renderer tests +
+    7 voice-pilot tests).
+  - **Voice pilot kit** ([`docs/12-VOICE-PILOT.md`](docs/12-VOICE-PILOT.md)): `python -m app.voice_pilot`
+    auditions the Edge voices (English/Urdu/Roman-Urdu-labelled) with network preflight, loudness
+    analysis, and a human listening checklist — run it on your network before `ENABLE_EDGE_TTS=1`.
     Frontend build passes.
   - **High-quality MP4 lessons** ([`docs/11-VIDEO-RENDERING.md`](docs/11-VIDEO-RENDERING.md)): approved
     script → designed 1280×720 slides → per-scene neural narration → FFmpeg H.264/AAC segments with
