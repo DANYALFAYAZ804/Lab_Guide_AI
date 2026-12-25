@@ -4,33 +4,80 @@ Assistant responses are produced by the deterministic service layer in services.
 (state machine + grounded templates). The response payload always states the provider,
 so nothing pretends to be LLM-generated when no external model is configured.
 """
+import json
+import os
+import time
 import uuid
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
+from starlette.middleware.base import BaseHTTPMiddleware
 
-from .auth import create_token, current_user, hash_password, require_roles, verify_password
+from .auth import (
+    create_token, current_user, decode_refresh_token, hash_password,
+    issue_token_pair, require_roles, revoke_refresh_token, verify_password,
+)
 from .db import Base, engine, get_db
+from .jobs import enqueue_generation
 from .models import (
     AuditRecord, ConversationMessage, ConversationSession, Department, Equipment,
-    Experiment, FeedbackFlag, Laboratory, LearningHistory, Role, SavedResource,
-    User, Video, VideoStatusHistory, equipment_safety_hash, experiment_safety_hash,
+    EquipmentAlias, EquipmentComponent, Experiment, ExperimentEquipment, ExperimentStep,
+    FeedbackFlag, FixSuggestion, KnowledgeSource, Laboratory, LearningHistory,
+    Notification, PpeRequirement, Role, SafetyInfo, SavedResource, SystemSetting,
+    User, UserRole, VerificationResult, Video, VideoGenerationJob, VideoStatusHistory,
+    WebsiteAuditFinding, WebsiteAuditSession, equipment_safety_hash, experiment_safety_hash,
 )
+from .providers import llm_general_answer, llm_status, providers_status
+from .qa import run_audit, verify_finding
 from .seed import seed
 from .services import (
-    CONFIRM_TECH, GENERAL_LABEL, build_explanation, contains_any, create_script_video,
-    decide_video, detect_language, equipment_for_experiment, equipment_out, experiment_out,
-    invalidate_videos_for, linked_experiments, log_agent, record_content_version,
-    resolve_equipment, safety_block, video_out, INJURY_WORDS, UNSAFE_WORDS,
+    CONFIRM_TECH, GENERAL_LABEL, build_explanation, build_questions, contains_any,
+    create_generation_job, create_script_video, decide_video, detect_language,
+    equipment_for_experiment, equipment_out, experiment_out, index_all_published,
+    index_document, index_equipment, index_experiment, invalidate_videos_for,
+    linked_experiments, log_agent, notify, notify_admins, record_content_version,
+    resolve_equipment, safety_block, search_knowledge, video_out, INJURY_WORDS, UNSAFE_WORDS,
 )
 
 app = FastAPI(title="LabGuide AI API", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    """Simple in-memory sliding-window limiter (single-process pilot control).
+    Limits: login attempts, chat messages, generation requests per client IP."""
+    LIMITS = [(("/api/auth/login", "/api/auth/register"), 20, 60),
+              (("/api/conversations",), 120, 60),
+              (("/api/videos/generate",), 30, 60)]
+    def __init__(self, app):
+        super().__init__(app)
+        self.buckets = defaultdict(deque)
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        for prefixes, limit, window in self.LIMITS:
+            if any(path.startswith(p) for p in prefixes):
+                key = (request.client.host if request.client else "unknown", prefixes[0])
+                now = time.time()
+                dq = self.buckets[key]
+                while dq and dq[0] < now - window:
+                    dq.popleft()
+                if len(dq) >= limit:
+                    return JSONResponse({"detail": "Too many requests - please wait a moment and retry."},
+                                        status_code=429)
+                dq.append(now)
+                break
+        return await call_next(request)
+
+
+app.add_middleware(RateLimitMiddleware)
 
 
 @app.on_event("startup")
@@ -40,6 +87,7 @@ def on_startup():
     db = SessionLocal()
     try:
         seed(db)
+        index_all_published(db)  # no-op once chunks exist (existing DBs backfill on upgrade)
     finally:
         db.close()
 
@@ -153,7 +201,7 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
                 password_hash=hash_password(body.password), preferred_language=body.preferred_language)
     user.roles = [role] if role else []
     db.add(user); db.commit(); db.refresh(user)
-    return {"access_token": create_token(user), "user": user_out(user)}
+    return issue_token_pair(db, user)
 
 
 @app.post("/api/auth/login")
@@ -161,7 +209,32 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == body.email.lower()).first()
     if not user or not verify_password(body.password, user.password_hash):
         raise HTTPException(401, "Invalid email or password")
-    return {"access_token": create_token(user), "user": user_out(user)}
+    return issue_token_pair(db, user)
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str
+
+
+@app.post("/api/auth/refresh")
+def refresh(body: RefreshIn, db: Session = Depends(get_db)):
+    """Rotate: the presented refresh token is single-use; a fresh pair is issued."""
+    try:
+        payload, _rec = decode_refresh_token(db, body.refresh_token)
+    except Exception:
+        db.rollback()
+        raise HTTPException(401, "Invalid, expired or already-used refresh token")
+    user = db.query(User).filter(User.id == payload.get("sub")).first()
+    if not user or not user.is_active:
+        raise HTTPException(401, "User not found or inactive")
+    return issue_token_pair(db, user)
+
+
+@app.post("/api/auth/logout")
+def logout(body: RefreshIn, db: Session = Depends(get_db)):
+    revoke_refresh_token(db, body.refresh_token)
+    db.commit()
+    return {"logged_out": True}
 
 
 @app.get("/api/me")
@@ -360,7 +433,19 @@ def handle_message(db, user, session: ConversationSession, body: MessageIn):
         eq = by_code(db, Equipment, body.equipment_code)
         return equipment_flow(db, session, eq, lang, want_video=wants_video)
 
-    # No DB entity - general knowledge path, labelled (docs/02 Part 9)
+    # No DB entity - general knowledge path, labelled (docs/02 Part 9).
+    # If a pilot-verified LLM is configured, it may answer Tier-3 concepts only;
+    # the label + instructor-confirmation advice are always attached.
+    llm = llm_general_answer(text, lang)
+    if llm.get("ok"):
+        log_agent(db, "RAGKnowledgeAgent", "tier3_llm", details={"model": llm.get("model")})
+        db.commit()
+        msg = (f"{GENERAL_LABEL} {llm['text']} {CONFIRM_TECH}")
+        near = db.query(Equipment).filter(Equipment.status == "published").limit(3).all()
+        return assistant_reply(msg, {"type": "general", "label": GENERAL_LABEL,
+                                     "provider": f"llm:{llm.get('model')}",
+                                     "suggestions": [equipment_out(e) for e in near]},
+                               lang), {"stage": "general", "language": lang}
     near = db.query(Equipment).filter(Equipment.status == "published").limit(3).all()
     msg = (f"I couldn't find that item in the approved lab database, so I won't invent details about it. "
            f"{GENERAL_LABEL} In general, {text} — for lab-specific procedures, specifications and safety, "
@@ -419,21 +504,46 @@ def get_messages(cid: str, db: Session = Depends(get_db), user: User = Depends(c
              "payload": m.payload or {}} for m in s.messages]
 
 
-@app.post("/api/conversations/{cid}/messages")
-def post_message(cid: str, body: MessageIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    s = db.query(ConversationSession).filter(ConversationSession.id == cid, ConversationSession.user_id == user.id).first()
-    if not s:
-        raise HTTPException(404, "Conversation not found")
+def _persist_turn(db, user, s, body: MessageIn):
     if body.text:
         s.messages.append(ConversationMessage(role="student", content=body.text,
                                               language=detect_language(body.text)))
     reply, new_state = handle_message(db, user, s, body)
     s.state = new_state
-    assistant_msg = ConversationMessage(role="assistant", content=reply["content"],
-                                        language=reply["language"], payload=reply["payload"])
-    s.messages.append(assistant_msg)
+    s.messages.append(ConversationMessage(role="assistant", content=reply["content"],
+                                          language=reply["language"], payload=reply["payload"]))
     db.commit()
-    return {"message": reply, "state": new_state, "provider": "rule-based-local"}
+    provider = (reply.get("payload") or {}).get("provider") or "rule-based-local"
+    return {"message": reply, "state": new_state, "provider": provider}
+
+
+@app.post("/api/conversations/{cid}/messages")
+def post_message(cid: str, body: MessageIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    s = db.query(ConversationSession).filter(ConversationSession.id == cid, ConversationSession.user_id == user.id).first()
+    if not s:
+        raise HTTPException(404, "Conversation not found")
+    return _persist_turn(db, user, s, body)
+
+
+@app.post("/api/conversations/{cid}/messages/stream")
+def post_message_stream(cid: str, body: MessageIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """SSE variant: events `token` (content chunks) then `done` (full payload).
+    The reply is computed by the same grounded engine, then streamed word-by-word."""
+    s = db.query(ConversationSession).filter(ConversationSession.id == cid, ConversationSession.user_id == user.id).first()
+    if not s:
+        raise HTTPException(404, "Conversation not found")
+    result = _persist_turn(db, user, s, body)
+    content = result["message"]["content"]
+
+    def events():
+        words = content.split(" ")
+        for i in range(0, len(words), 4):
+            chunk = " ".join(words[i:i + 4]) + (" " if i + 4 < len(words) else "")
+            yield f"event: token\ndata: {json.dumps({'text': chunk})}\n\n"
+        yield f"event: done\ndata: {json.dumps(result)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # ---------------------------------------------------------------- video library
@@ -457,6 +567,8 @@ def video_decide(body: DecideIn, db: Session = Depends(get_db), user: User = Dep
 
 @app.post("/api/videos/generate")
 def video_generate(body: DecideIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    if get_setting(db, "lesson_generation_enabled", True) is False:
+        raise HTTPException(403, "Lesson generation is currently disabled by an administrator.")
     eq = by_code(db, Equipment, body.equipment_code)
     exp = by_code(db, Experiment, body.experiment_code) if body.experiment_code else None
     result = create_script_video(db, user.id, eq.id, exp.id if exp else None, body.language, body.version_type)
@@ -502,6 +614,9 @@ def flag(body: FlagIn, db: Session = Depends(get_db), user: User = Depends(curre
             v.status = "flagged"; v.flag_reason = body.reason or "flagged by user"
             v.history.append(VideoStatusHistory(from_status="active", to_status="flagged",
                                                 reason=body.reason, actor_id=user.id))
+            notify_admins(db, "Video flagged by a student",
+                          f"Lesson {v.equipment.code} ({v.language}) was flagged: {body.reason or 'no reason given'}",
+                          link=f"/videos/{v.id}", kind="video_flagged")
     db.commit()
     return {"id": str(f.id), "status": f.status}
 
@@ -662,6 +777,12 @@ def patch_equipment(code: str, body: AdminEquipmentPatch, db: Session = Depends(
         invalidated = invalidate_videos_for(db, equipment_id=eq.id,
                                             reason=("safety content changed" if safety_changed else body.reason) or "content version changed",
                                             actor_id=user.id)
+    index_equipment(db, eq)
+    students = [u for u in db.query(User).all() if "student" in {r.name for r in u.roles}]
+    notify(db, [u.id for u in students], f"{eq.name_en} updated (v{eq.current_version})",
+           body.reason or "Approved content was updated by lab staff.",
+           link=f"/equipment/{eq.code}", kind="content_published")
+    db.commit()
     return {**equipment_out(eq), "safety_changed": safety_changed, "videos_invalidated": invalidated}
 
 
@@ -672,3 +793,515 @@ def admin_feedback(db: Session = Depends(get_db),
     return [{"id": str(f.id), "target_type": f.target_type, "target_id": str(f.target_id),
              "reason": f.reason, "status": f.status,
              "created_at": f.created_at.isoformat() if f.created_at else None} for f in rows]
+
+
+# ================================================================ Phase 5-8 additions
+def get_setting(db, key, default=None):
+    row = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+    return row.value if row else default
+
+
+def set_setting(db, key, value):
+    row = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+    if row:
+        row.value = value
+    else:
+        db.add(SystemSetting(key=key, value=value))
+
+
+def _staff_only_visible(obj_status, user):
+    roles = {r.name for r in user.roles}
+    return obj_status == "published" or bool(roles & {"content_admin", "platform_admin", "technician", "instructor"})
+
+
+# ---------------------------------------------------------------- notifications
+def notification_out(n: Notification):
+    return {"id": str(n.id), "title": n.title, "body": n.body, "link": n.link,
+            "kind": n.kind, "is_read": n.is_read,
+            "created_at": n.created_at.isoformat() if n.created_at else None}
+
+
+@app.get("/api/notifications")
+def list_notifications(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    rows = db.query(Notification).filter(Notification.user_id == user.id).order_by(
+        Notification.created_at.desc()).limit(50).all()
+    return [notification_out(n) for n in rows]
+
+
+@app.post("/api/notifications/{nid}/read")
+def read_notification(nid: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    n = db.query(Notification).filter(Notification.id == nid, Notification.user_id == user.id).first()
+    if not n:
+        raise HTTPException(404, "Notification not found")
+    n.is_read = True
+    db.commit()
+    return notification_out(n)
+
+
+# ---------------------------------------------------------------- practice questions
+@app.get("/api/equipment/{code}/questions")
+def equipment_questions(code: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    eq = by_code(db, Equipment, code)
+    if not _staff_only_visible(eq.status, user):
+        raise HTTPException(404, "Equipment not found")
+    return {"equipment_code": eq.code, "questions": build_questions(eq)}
+
+
+@app.get("/api/experiments/{code}/questions")
+def experiment_questions(code: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    exp = by_code(db, Experiment, code)
+    if not _staff_only_visible(exp.status, user):
+        raise HTTPException(404, "Experiment not found")
+    eqs = equipment_for_experiment(db, exp.id) or db.query(Equipment).filter(
+        Equipment.laboratory_id == exp.laboratory_id, Equipment.status == "published").all()[:1]
+    if not eqs:
+        return {"experiment_code": exp.code, "questions": []}
+    return {"experiment_code": exp.code, "questions": build_questions(eqs[0], exp)}
+
+
+# ---------------------------------------------------------------- knowledge search + uploads
+@app.get("/api/knowledge/search")
+def knowledge_search(q: str = Query(min_length=2), limit: int = 8,
+                     db: Session = Depends(get_db), _: User = Depends(current_user)):
+    return {"query": q, "results": search_knowledge(db, q, max(1, min(limit, 20)))}
+
+
+@app.get("/api/admin/knowledge/sources")
+def knowledge_sources(db: Session = Depends(get_db),
+                      _: User = Depends(require_roles("content_admin", "platform_admin", "technician", "instructor"))):
+    rows = db.query(KnowledgeSource).order_by(KnowledgeSource.created_at.desc()).all()
+    return [{"id": str(s.id), "title": s.title, "filename": s.filename,
+             "language": s.language, "status": s.status,
+             "created_at": s.created_at.isoformat() if s.created_at else None} for s in rows]
+
+
+@app.post("/api/admin/knowledge/upload")
+async def knowledge_upload(file: UploadFile = File(...), title: str = "",
+                           db: Session = Depends(get_db),
+                           user: User = Depends(require_roles("content_admin", "platform_admin", "technician"))):
+    name = (file.filename or "").lower()
+    if not name.endswith((".txt", ".md", ".json")):
+        raise HTTPException(415, "Only .txt, .md and .json documents are accepted in this build (PDF ingestion is a deferred Phase-7 item).")
+    raw = await file.read()
+    if len(raw) > 1_000_000:
+        raise HTTPException(413, "Document exceeds the 1 MB pilot limit.")
+    text = raw.decode("utf-8", errors="replace")
+    src = KnowledgeSource(title=title or file.filename, filename=file.filename,
+                          content_type=file.content_type or "", language=detect_language(text[:2000]),
+                          uploaded_by=user.id)
+    db.add(src)
+    db.flush()
+    chunks = index_document(db, src, text, src.language)
+    db.add(AuditRecord(actor_id=user.id, action="knowledge_upload", entity_type="knowledge_source",
+                       entity_id=str(src.id), details={"chunks": chunks, "bytes": len(raw)}))
+    db.commit()
+    db.refresh(src)
+    return {"id": str(src.id), "title": src.title, "chunks_indexed": chunks, "language": src.language}
+
+
+# ---------------------------------------------------------------- downloads (script / subtitles)
+@app.get("/api/videos/{vid}/script.json")
+def download_script(vid: str, db: Session = Depends(get_db), _: User = Depends(current_user)):
+    v = db.query(Video).filter(Video.id == vid).first()
+    if not v:
+        raise HTTPException(404, "Video not found")
+    payload = {"video": video_out(v), "scenes": v.script.scenes if v.script else []}
+    return JSONResponse(payload, headers={
+        "Content-Disposition": f'attachment; filename="labguide-{v.equipment.code if v.equipment else "lesson"}-{v.language}-script.json"'})
+
+
+@app.get("/api/videos/{vid}/subtitles.vtt")
+def download_vtt(vid: str, lang: str = "", db: Session = Depends(get_db), _: User = Depends(current_user)):
+    v = db.query(Video).filter(Video.id == vid).first()
+    if not v:
+        raise HTTPException(404, "Video not found")
+    want = lang or v.language
+    sub = next((s for s in v.subtitles if s.language == want), None)
+    if not sub:
+        raise HTTPException(404, f"No subtitles in {want} for this lesson")
+    return PlainTextResponse(sub.vtt_content, media_type="text/vtt", headers={
+        "Content-Disposition": f'attachment; filename="subtitles-{want}.vtt"'})
+
+
+# ---------------------------------------------------------------- background generation jobs
+def job_out(j: VideoGenerationJob):
+    return {"job_id": str(j.id), "status": j.status, "backend": j.backend,
+            "equipment_id": str(j.equipment_id), "experiment_id": str(j.experiment_id) if j.experiment_id else None,
+            "language": j.language, "version_type": j.version_type,
+            "video_id": str(j.video_id) if j.video_id else None, "error": j.error or ""}
+
+
+@app.post("/api/jobs/generate")
+def generate_async(body: DecideIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    if get_setting(db, "lesson_generation_enabled", True) is False:
+        raise HTTPException(403, "Lesson generation is currently disabled by an administrator. The script/storyboard fallback path remains available in chat.")
+    eq = by_code(db, Equipment, body.equipment_code)
+    exp = by_code(db, Experiment, body.experiment_code) if body.experiment_code else None
+    job = create_generation_job(db, user.id, eq.id, exp.id if exp else None, body.language, body.version_type)
+    runner = enqueue_generation(str(job.id), str(user.id), str(eq.id),
+                                str(exp.id) if exp else None, body.language, body.version_type)
+    return {**job_out(job), "runner": runner}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str, db: Session = Depends(get_db), _: User = Depends(current_user)):
+    j = db.query(VideoGenerationJob).filter(VideoGenerationJob.id == job_id).first()
+    if not j:
+        raise HTTPException(404, "Job not found")
+    return job_out(j)
+
+
+@app.get("/api/admin/jobs")
+def list_jobs(db: Session = Depends(get_db),
+              _: User = Depends(require_roles("content_admin", "platform_admin", "technician"))):
+    rows = db.query(VideoGenerationJob).order_by(VideoGenerationJob.created_at.desc()).limit(50).all()
+    return [job_out(j) for j in rows]
+
+
+# ---------------------------------------------------------------- providers status
+@app.get("/api/providers/status")
+def provider_status(_: User = Depends(current_user)):
+    return providers_status()
+
+
+# ---------------------------------------------------------------- admin users / settings / reports
+@app.get("/api/admin/users")
+def list_users(db: Session = Depends(get_db),
+               _: User = Depends(require_roles("platform_admin"))):
+    return [user_out(u) | {"is_active": u.is_active} for u in db.query(User).order_by(User.created_at).all()]
+
+
+class UserPatch(BaseModel):
+    roles: list[str] | None = None
+    is_active: bool | None = None
+
+
+@app.patch("/api/admin/users/{uid}")
+def patch_user(uid: str, body: UserPatch, db: Session = Depends(get_db),
+               admin: User = Depends(require_roles("platform_admin"))):
+    target = db.query(User).filter(User.id == uid).first()
+    if not target:
+        raise HTTPException(404, "User not found")
+    if body.roles is not None:
+        roles = []
+        for name in body.roles:
+            r = db.query(Role).filter(Role.name == name).first()
+            if not r:
+                raise HTTPException(422, f"Unknown role: {name}")
+            roles.append(r)
+        if "platform_admin" not in body.roles and "platform_admin" in {r.name for r in target.roles}:
+            n_admins = db.query(func.count(User.id)).join(User.roles).filter(Role.name == "platform_admin").scalar()
+            if n_admins <= 1:
+                raise HTTPException(400, "Cannot remove the last platform administrator.")
+        target.roles = roles
+    if body.is_active is not None:
+        if target.id == admin.id and not body.is_active:
+            raise HTTPException(400, "You cannot deactivate your own account.")
+        target.is_active = body.is_active
+    db.add(AuditRecord(actor_id=admin.id, action="user_update", entity_type="user", entity_id=str(target.id)))
+    db.commit()
+    db.refresh(target)
+    return user_out(target) | {"is_active": target.is_active}
+
+
+ALLOWED_SETTING_KEYS = {"lesson_generation_enabled", "monthly_generation_budget_usd",
+                        "institution_name", "default_language"}
+
+
+@app.get("/api/admin/settings")
+def get_settings(db: Session = Depends(get_db),
+                 _: User = Depends(require_roles("platform_admin", "content_admin"))):
+    rows = db.query(SystemSetting).all()
+    out = {r.key: r.value for r in rows}
+    out.setdefault("lesson_generation_enabled", True)
+    return {"settings": out, "allowed_keys": sorted(ALLOWED_SETTING_KEYS)}
+
+
+@app.patch("/api/admin/settings")
+def patch_settings(body: dict, db: Session = Depends(get_db),
+                   admin: User = Depends(require_roles("platform_admin"))):
+    for k, v in (body or {}).items():
+        if k not in ALLOWED_SETTING_KEYS:
+            raise HTTPException(422, f"Setting not allowed: {k}")
+        set_setting(db, k, v)
+    db.add(AuditRecord(actor_id=admin.id, action="settings_update", entity_type="settings"))
+    db.commit()
+    return {"settings": {r.key: r.value for r in db.query(SystemSetting).all()}}
+
+
+@app.get("/api/admin/reports")
+def admin_reports(db: Session = Depends(get_db),
+                  _: User = Depends(require_roles("content_admin", "platform_admin", "instructor"))):
+    from .models import AgentExecutionLog
+    total_jobs = db.query(func.count(VideoGenerationJob.id)).scalar() or 0
+    completed = db.query(func.count(VideoGenerationJob.id)).filter(
+        VideoGenerationJob.status == "completed").scalar() or 0
+    served_exact = db.query(func.count(AgentExecutionLog.id)).filter(
+        AgentExecutionLog.decision == "serve_exact").scalar() or 0
+    served_total = db.query(func.coalesce(func.sum(Video.times_served), 0)).scalar() or 0
+    budget = get_setting(db, "monthly_generation_budget_usd", None)
+    # Cost figures are ESTIMATES for the internal script route (docs/08 Part 25):
+    # ~US$0.25 per generated lesson all-in at pilot scale; provider routes cost more.
+    est_cost = round(completed * 0.25, 2)
+    return {
+        "videos_by_status": {s: db.query(func.count(Video.id)).filter(Video.status == s).scalar()
+                             for s in ("active", "outdated", "flagged")},
+        "generation_jobs": {"total": total_jobs, "completed": completed},
+        "reuse": {"exact_serves": served_exact, "total_times_served": int(served_total)},
+        "estimated_generation_cost_usd": est_cost,
+        "cost_model": "estimate only: completed script lessons x US$0.25 (docs/08 Part 25); verify against provider invoices",
+        "monthly_budget_usd_setting": budget,
+        "budget_status": ("over budget (estimate)" if budget is not None and est_cost > float(budget)
+                          else "within budget (estimate)" if budget is not None else "no budget set"),
+    }
+
+
+# ---------------------------------------------------------------- content management (draft -> review -> publish)
+class ComponentIn(BaseModel):
+    name: str
+    function: str = ""
+    why_it_matters: str = ""
+
+
+class EquipmentCreate(BaseModel):
+    code: str
+    name_en: str
+    name_ur: str = ""
+    category: str = ""
+    laboratory_code: str
+    description: str = ""
+    working_principle: str = ""
+    specifications: dict = {}
+    safety_level: str = "low"
+    aliases: list[str] = []
+    components: list[ComponentIn] = []
+    ppe: list[str] = []
+    hazards: str = ""
+    emergency_notes: str = ""
+
+
+class StepIn(BaseModel):
+    title: str
+    detail: str = ""
+    why: str = ""
+    safety_note: str = ""
+
+
+class ExperimentCreate(BaseModel):
+    code: str
+    name: str
+    laboratory_code: str
+    objective: str = ""
+    materials: list[str] = []
+    steps: list[StepIn] = []
+    equipment_codes: list[str] = []
+    expected_results: str = ""
+    calculations: str = ""
+    formulas: list[dict] = []
+    common_mistakes: list = []
+    safety_notes: str = ""
+    estimated_duration_minutes: int | None = None
+
+
+@app.get("/api/admin/equipment/all")
+def list_equipment_all(status: str = "", db: Session = Depends(get_db),
+                       _: User = Depends(require_roles("content_admin", "platform_admin", "technician", "instructor"))):
+    q = db.query(Equipment)
+    if status:
+        q = q.filter(Equipment.status == status)
+    return [equipment_out(e) for e in q.order_by(Equipment.created_at.desc()).all()]
+
+
+@app.post("/api/admin/equipment", status_code=201)
+def create_equipment(body: EquipmentCreate, db: Session = Depends(get_db),
+                     user: User = Depends(require_roles("content_admin", "platform_admin", "technician"))):
+    if db.query(Equipment).filter(Equipment.code == body.code).first():
+        raise HTTPException(409, f"Equipment code {body.code} already exists")
+    lab = db.query(Laboratory).filter(Laboratory.code == body.laboratory_code).first()
+    if not lab:
+        raise HTTPException(422, f"Unknown laboratory_code: {body.laboratory_code}")
+    if body.safety_level not in ("low", "medium", "high"):
+        raise HTTPException(422, "safety_level must be low|medium|high")
+    eq = Equipment(code=body.code, name_en=body.name_en, name_ur=body.name_ur,
+                   department_id=lab.department_id, laboratory_id=lab.id, category=body.category,
+                   description=body.description, working_principle=body.working_principle,
+                   specifications=body.specifications, safety_level=body.safety_level,
+                   status="draft", current_version=1, created_by=user.id)
+    db.add(eq); db.flush()
+    for a in body.aliases:
+        db.add(EquipmentAlias(equipment_id=eq.id, alias=a, language=detect_language(a)))
+    for i, c in enumerate(body.components):
+        db.add(EquipmentComponent(equipment_id=eq.id, name=c.name, function=c.function,
+                                  why_it_matters=c.why_it_matters, sort_order=i))
+    for p in body.ppe:
+        db.add(PpeRequirement(equipment_id=eq.id, item=p))
+    db.add(SafetyInfo(equipment_id=eq.id, hazards=body.hazards, emergency_notes=body.emergency_notes,
+                      supervision_required=(body.safety_level == "high")))
+    db.flush()
+    record_content_version(db, "equipment", eq, user.id, {"created": True})
+    db.add(AuditRecord(actor_id=user.id, action="equipment_create", entity_type="equipment", entity_id=str(eq.id)))
+    db.commit()
+    db.refresh(eq)
+    return equipment_out(eq)
+
+
+@app.post("/api/admin/experiments", status_code=201)
+def create_experiment(body: ExperimentCreate, db: Session = Depends(get_db),
+                      user: User = Depends(require_roles("content_admin", "platform_admin", "technician", "instructor"))):
+    if db.query(Experiment).filter(Experiment.code == body.code).first():
+        raise HTTPException(409, f"Experiment code {body.code} already exists")
+    lab = db.query(Laboratory).filter(Laboratory.code == body.laboratory_code).first()
+    if not lab:
+        raise HTTPException(422, f"Unknown laboratory_code: {body.laboratory_code}")
+    exp = Experiment(code=body.code, name=body.name, laboratory_id=lab.id,
+                     department_id=lab.department_id, objective=body.objective,
+                     materials=body.materials, expected_results=body.expected_results,
+                     calculations=body.calculations, formulas=body.formulas,
+                     common_mistakes=body.common_mistakes, safety_notes=body.safety_notes,
+                     estimated_duration_minutes=body.estimated_duration_minutes,
+                     status="draft", current_version=1)
+    db.add(exp); db.flush()
+    for i, s in enumerate(body.steps, 1):
+        db.add(ExperimentStep(experiment_id=exp.id, sort_order=i, title=s.title, detail=s.detail,
+                              why=s.why, safety_note=s.safety_note))
+    for code in body.equipment_codes:
+        eq = db.query(Equipment).filter(Equipment.code == code).first()
+        if not eq:
+            raise HTTPException(422, f"Unknown equipment code: {code}")
+        db.add(ExperimentEquipment(experiment_id=exp.id, equipment_id=eq.id, role="required"))
+    db.flush()
+    record_content_version(db, "experiment", exp, user.id, {"created": True})
+    db.add(AuditRecord(actor_id=user.id, action="experiment_create", entity_type="experiment", entity_id=str(exp.id)))
+    db.commit()
+    db.refresh(exp)
+    return experiment_out(exp)
+
+
+def _publish_guard(obj, user, obj_label):
+    roles = {r.name for r in user.roles}
+    author_id = getattr(obj, "created_by", None)
+    if author_id is not None and str(author_id) == str(user.id) and "platform_admin" not in roles:
+        raise HTTPException(403, f"The author cannot publish their own {obj_label}; a second staff member must approve it.")
+
+
+@app.post("/api/admin/equipment/{code}/submit-review")
+def submit_equipment(code: str, db: Session = Depends(get_db),
+                     _: User = Depends(require_roles("content_admin", "platform_admin", "technician", "instructor"))):
+    eq = by_code(db, Equipment, code)
+    if eq.status not in ("draft", "archived"):
+        raise HTTPException(409, f"Only draft equipment can be submitted (current: {eq.status})")
+    eq.status = "in_review"; db.commit(); db.refresh(eq)
+    return equipment_out(eq)
+
+
+@app.post("/api/admin/equipment/{code}/publish")
+def publish_equipment(code: str, db: Session = Depends(get_db),
+                      user: User = Depends(require_roles("content_admin", "platform_admin", "instructor"))):
+    eq = by_code(db, Equipment, code)
+    _publish_guard(eq, user, "equipment")
+    eq.status = "published"
+    db.add(AuditRecord(actor_id=user.id, action="equipment_publish", entity_type="equipment", entity_id=str(eq.id)))
+    db.commit()
+    db.refresh(eq)
+    index_equipment(db, eq)
+    return equipment_out(eq)
+
+
+@app.post("/api/admin/experiments/{code}/submit-review")
+def submit_experiment(code: str, db: Session = Depends(get_db),
+                      _: User = Depends(require_roles("content_admin", "platform_admin", "technician", "instructor"))):
+    exp = by_code(db, Experiment, code)
+    if exp.status not in ("draft", "archived"):
+        raise HTTPException(409, f"Only draft experiments can be submitted (current: {exp.status})")
+    exp.status = "in_review"; db.commit(); db.refresh(exp)
+    return experiment_out(exp)
+
+
+@app.post("/api/admin/experiments/{code}/publish")
+def publish_experiment(code: str, db: Session = Depends(get_db),
+                       user: User = Depends(require_roles("content_admin", "platform_admin", "instructor"))):
+    exp = by_code(db, Experiment, code)
+    exp.status = "published"
+    db.add(AuditRecord(actor_id=user.id, action="experiment_publish", entity_type="experiment", entity_id=str(exp.id)))
+    db.commit()
+    db.refresh(exp)
+    index_experiment(db, exp)
+    return experiment_out(exp)
+
+
+# ---------------------------------------------------------------- website QA (Phase 6, docs/07)
+def qa_session_out(s: WebsiteAuditSession):
+    return {"id": str(s.id), "base_url": s.base_url, "status": s.status,
+            "score_total": s.score_total, "scores": s.scores or {},
+            "created_at": s.created_at.isoformat() if s.created_at else None,
+            "completed_at": s.completed_at.isoformat() if s.completed_at else None}
+
+
+def qa_finding_out(f: WebsiteAuditFinding, db):
+    from .models import IssueEvidence
+    ev = db.query(IssueEvidence).filter(IssueEvidence.finding_id == f.id).all()
+    fixes = db.query(FixSuggestion).filter(FixSuggestion.finding_id == f.id).all()
+    vers = db.query(VerificationResult).filter(VerificationResult.finding_id == f.id).all()
+    return {"id": str(f.id), "category": f.category, "title": f.title, "description": f.description,
+            "page": f.page, "severity": f.severity, "confidence": f.confidence,
+            "recommendation": f.recommendation, "status": f.status,
+            "evidence": [{"kind": e.kind, "url": e.url, "detail": (e.detail or "")[:500]} for e in ev],
+            "fix_suggestions": [{"id": str(x.id), "suggestion": x.suggestion, "status": x.status} for x in fixes],
+            "verifications": [{"passed": v.passed, "notes": v.notes} for v in vers]}
+
+
+class QARunIn(BaseModel):
+    base_url: str | None = None
+
+
+@app.post("/api/admin/qa/run")
+def qa_run(body: QARunIn, db: Session = Depends(get_db),
+           user: User = Depends(require_roles("platform_admin", "content_admin"))):
+    base_url = (body.base_url or os.environ.get("QA_BASE_URL") or "http://127.0.0.1:3000").strip()
+    session = run_audit(db, base_url, user)
+    return qa_session_out(session)
+
+
+@app.get("/api/admin/qa/sessions")
+def qa_sessions(db: Session = Depends(get_db),
+                _: User = Depends(require_roles("platform_admin", "content_admin"))):
+    rows = db.query(WebsiteAuditSession).order_by(WebsiteAuditSession.created_at.desc()).limit(20).all()
+    return [qa_session_out(s) for s in rows]
+
+
+@app.get("/api/admin/qa/sessions/{sid}")
+def qa_session_detail(sid: str, db: Session = Depends(get_db),
+                      _: User = Depends(require_roles("platform_admin", "content_admin"))):
+    s = db.query(WebsiteAuditSession).filter(WebsiteAuditSession.id == sid).first()
+    if not s:
+        raise HTTPException(404, "Audit session not found")
+    findings = db.query(WebsiteAuditFinding).filter(
+        WebsiteAuditFinding.session_id == s.id).all()
+    return {**qa_session_out(s), "findings": [qa_finding_out(f, db) for f in findings]}
+
+
+class FixIn(BaseModel):
+    suggestion: str
+
+
+@app.post("/api/admin/qa/findings/{fid}/fix-suggestion")
+def qa_fix(fid: str, body: FixIn, db: Session = Depends(get_db),
+           user: User = Depends(require_roles("platform_admin", "content_admin"))):
+    f = db.query(WebsiteAuditFinding).filter(WebsiteAuditFinding.id == fid).first()
+    if not f:
+        raise HTTPException(404, "Finding not found")
+    fix = FixSuggestion(finding_id=f.id, suggestion=body.suggestion, created_by=user.id)
+    db.add(fix); db.commit(); db.refresh(fix)
+    return {"id": str(fix.id), "suggestion": fix.suggestion, "status": fix.status}
+
+
+@app.post("/api/admin/qa/findings/{fid}/verify")
+def qa_verify(fid: str, db: Session = Depends(get_db),
+              _: User = Depends(require_roles("platform_admin", "content_admin"))):
+    f = db.query(WebsiteAuditFinding).filter(WebsiteAuditFinding.id == fid).first()
+    if not f:
+        raise HTTPException(404, "Finding not found")
+    result = verify_finding(db, f)
+    db.add(result)
+    db.commit()
+    return {"passed": result.passed, "notes": result.notes, "finding_status": f.status}

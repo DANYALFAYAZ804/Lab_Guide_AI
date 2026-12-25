@@ -8,6 +8,7 @@ export default function Dashboard() {
   const router = useRouter();
   const [labs, setLabs] = useState([]); const [eq, setEq] = useState([]);
   const [exps, setExps] = useState([]); const [hist, setHist] = useState([]);
+  const [notes, setNotes] = useState([]);
   const [err, setErr] = useState("");
   useEffect(() => {
     if (!getToken()) { router.push("/login"); return; }
@@ -17,6 +18,7 @@ export default function Dashboard() {
         setEq(await api("/api/equipment"));
         setExps(await api("/api/experiments"));
         setHist(await api("/api/history"));
+        setNotes(await api("/api/notifications"));
       } catch (e) { setErr(e.message); }
     })();
   }, [router]);
@@ -31,6 +33,8 @@ export default function Dashboard() {
         <Link className="btn secondary" href="/videos">🎬 Video Library</Link>
         <Link className="btn secondary" href="/saved">🔖 Saved</Link>
         <Link className="btn secondary" href="/history">🕘 History</Link>
+        <Link className="btn secondary" href="/knowledge">📚 Knowledge search</Link>
+        <Link className="btn secondary" href="/notifications">🔔 Notifications{notes.some((n) => !n.is_read) ? ` (${notes.filter((n) => !n.is_read).length})` : ""}</Link>
       </div>
       <h2 className="sec">Your laboratories</h2>
       <div className="grid">{labs.map((l) => (
@@ -52,6 +56,14 @@ export default function Dashboard() {
           <div className="row" style={{ marginTop: 8 }}><span className="sourcechip">{e.code} v{e.version}</span>{e.estimated_duration_minutes && <span className="chip">~{e.estimated_duration_minutes} min</span>}</div>
         </Link>))}
       </div>
+      {notes.length > 0 && <>
+        <h2 className="sec">Latest notifications</h2>
+        {notes.slice(0, 3).map((n) => (
+          <div className="card" key={n.id} style={{ marginBottom: 8 }}>
+            <strong>{n.title}</strong> <span className="muted">{n.body}</span>
+            {n.link && <> <Link href={n.link}>Open →</Link></>}
+          </div>))}
+      </>}
       <h2 className="sec">Recently viewed</h2>
       {hist.length === 0 ? <p className="muted">Nothing yet — open an equipment or experiment page and it will appear here.</p> :
         <table><thead><tr><th>Item</th><th>Type</th><th>When</th></tr></thead>

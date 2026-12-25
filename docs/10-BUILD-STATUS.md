@@ -1,36 +1,39 @@
-# 10 — Build Status (Phase 2–4 MVP core implemented)
+# 10 — Build Status (blueprint build complete at code level)
 
-> Updated 23 Dec 2026 on branch `arena/9b4f41d6-lab-guide-ai`.
-> **Verified this build:** backend pytest **17 passed** (`backend/tests`, critical cases TC-01…TC-11
-> from docs/08); frontend `next build` passes (16 routes). Docker Compose/Dockerfiles are **not**
-> sandbox-verified (no Docker/FFmpeg/PostgreSQL in the agent environment) — see README.
+> Updated 23 Dec 2026 on branch `arena/ddd3b0d3-lab-guide-ai` (from `main` @ PR #3 merge).
+> **Verified:** backend pytest **33 passed** (TC-01…TC-11 + Phase 5–8 suites); frontend
+> `next build` passes (**19 routes** incl. `/qa`, `/knowledge`, `/notifications`).
+> Docker/PostgreSQL/Redis deployments remain unverified in this sandbox (no Docker there) —
+> compose + migrations are provided and labelled as such.
 
-## Implemented (working code)
-| Blueprint item | Location | Notes / honest limits |
+## Implemented (working code, on top of the Phase 2–4 MVP)
+
+| Blueprint area | Location | Notes / honest limits |
 |---|---|---|
-| Auth + RBAC (student/instructor/technician/content_admin/platform_admin) | `backend/app/auth.py`, `main.py` | PBKDF2-HMAC-SHA256 (600k rounds) stdlib hashing; PyJWT HS256; 12h pilot access tokens. Argon2id + refresh rotation = hardening TODO. |
-| Departments/labs/equipment/experiments catalogue (Published-only) | `models.py`, `main.py`, seed (5 equipment, 4 experiments, 2 labs) | SQLite in dev; models are PostgreSQL-portable. One seeded equipment deliberately lacks specifications to demo disclosure. |
-| Equipment/experiment detail (safety-first, parts, principle, steps w/ why+safety, formulas, mistakes) | frontend pages + API | Missing fields render disclosure text, never invented content. |
-| Assistant: intents, language detection (EN/Urdu/Roman Urdu), entity resolution, clarify, confirm-before-video, multi-experiment choice | `services.py` + `main.py handle_message` | **Rule-based local engine** — no external LLM key in this environment; responses carry `provider: rule-based-local` and source citations. LLM gateway (docs/02 §10.2) is the Phase-3 upgrade path behind the same interfaces. |
-| Safety interrupts (injury TC-11, unsafe shortcut TC-10), high-risk verbatim warning | `services.py` | Deterministic keyword + record checks. |
-| Safety validation (deterministic: PPE present, warning present, unsafe phrases) | `services.validate_safety_content` | Blocks generation when PPE missing (TC-09). LLM review layer = later phase. |
-| Video Library + decision service + DB partial unique indexes | `services.decide_video/create_script_video`, `models.Video` indexes | TC-01 exact-serve/no-duplicate, TC-03 similar-offer, TC-02 generate-once all test-covered. |
-| Script/storyboard generation (8 segments, safety before overview, WebVTT subtitles) | `services.build_script_scenes`, `/videos/[id]` page | Delivered as `kind=script_only` — **no MP4 rendering** (no FFmpeg/provider key here); UI says so honestly (TC-06/07 doctrine). Route-A FFmpeg render + TTS = next build step. |
-| Version bump admin → videos Outdated (safety hard-invalidation) | `PATCH /api/admin/equipment/{code}` | TC-04/05 test-covered. Reactivation blocked on safety-hash mismatch or duplicate key. |
-| Feedback/flag → unservable; history; saved resources | `/api/feedback`, `/api/history`, `/api/saved` | Aggregate `times_served` only; no requester attribution on videos. |
-| Admin dashboard (overview counts, video status, flags, publish version) | `/admin` page | Basic Phase-2 admin per blueprint. |
-| Audit/agent logs | `AuditRecord`, `AgentExecutionLog` rows written on key actions | Retention jobs = ops TODO. |
+| Auth: rotating refresh tokens + revocation/logout, shorter access tokens, 401 auto-refresh in UI | `auth.py`, `/api/auth/refresh|logout`, `frontend/src/lib/api.js` | Single-use rotation tested incl. reuse rejection. Password reset mail flow still needs a mail service (admin can reset roles/active via Users; self-service reset endpoint intentionally not faked). |
+| Rate limiting (login/chat/generate per IP) | `RateLimitMiddleware` in `main.py` | In-memory single-process pilot control. |
+| Provider gateway: OpenAI-compatible LLM adapter, edge-tts TTS adapter, ffmpeg render check, storage status | `backend/app/providers.py`, `/api/providers/status`, Admin → Provider status | **Disabled unless configured AND pilot-verified** (`LLM_VERIFIED=1`, `ENABLE_EDGE_TTS=1`). General Tier-3 answers use the LLM only then, always labelled. Browser `speechSynthesis` voice is the working TTS today. |
+| Background jobs: persisted job rows, local thread runner, optional Celery path (`USE_CELERY=1`) | `backend/app/jobs.py`, `/api/jobs/generate`, `/api/jobs/{id}` | Generation core re-checks the library (duplicate-safe) in the worker too. Celery/Redis need `requirements-optional.txt` + a broker — unverified here. |
+| Script/storyboard downloads + subtitle (VTT) downloads | `/api/videos/{id}/script.json`, `.../subtitles.vtt`, video page buttons | Lessons remain `script_only` until ffmpeg+verified TTS render MP4s (render gate in `providers.py`). |
+| Lesson versions Standard/Short/Long | `build_script_scenes(version_type)` | Long adds Deep Dive/Troubleshooting; Short keeps Safety+Summary. |
+| Hybrid knowledge search with citations + document upload (.txt/.md/.json, ≤1 MB) + reindex on publish | `services.search_knowledge/index_*`, `/api/knowledge/search`, `/api/admin/knowledge/upload`, `/knowledge` page | Dev fusion = TF-IDF keyword + char-ngram (labelled in every result). Postgres deployment uses pgvector per `backend/migrations/001_pgvector.sql` (unverified here). PDF ingestion deferred. |
+| Practice questions (PPE/purpose/principle/objective/expected/why-step) from DB fields only | `services.build_questions`, `/api/{equipment,experiments}/{code}/questions`, `Quiz` component on detail + video pages | Deterministic templates; answers cite record + version. |
+| Chat SSE streaming + browser voice (mic input + Listen TTS) | `/messages/stream`, assistant page `SpeakButton`/mic | Roman Urdu mic/TTS use English voices in-browser (labelled); native voices depend on provider gate. |
+| Notifications (video ready, content published, video flagged → admins) | `services.notify*`, `/api/notifications`, dashboard preview + `/notifications` page | In-app only (no email/push provider configured). |
+| Admin: users & roles, settings (generation kill-switch + budget), usage/cost report (labelled estimates), jobs list | `/api/admin/users|settings|reports|jobs`, Admin page sections | Last-platform-admin and self-deactivate guards included. |
+| Content workflow: create draft equipment/experiment → submit-review → publish (author≠approver for non-platform admins), reindex on publish | `/api/admin/equipment|experiments...`, Admin forms | Seed records keep the existing version-bump endpoint for edits. |
+| **Phase 6 Website QA**: live HTTP audit runner, HTML a11y/SEO/responsive heuristics, weighted 0–100 scoring with confidence, findings+evidence+fix suggestions, verify-after-rerun (TC-12 mechanics) | `backend/app/qa.py`, `/api/admin/qa/*`, `/qa` dashboard | v1 = HTTP/HTML checks against the running site (base URL configurable, default `http://127.0.0.1:3000`). Playwright screenshots, keyboard/screen-reader passes and real-device widths are the documented 6b upgrade — findings carry confidence + HTML evidence instead of pretending. |
+| Production shape: pgvector Postgres image, Redis, MinIO, Dockerfiles, optional-deps file | `docker-compose.yml`, `backend/Dockerfile`, `frontend/Dockerfile`, `requirements-optional.txt` | Not exercised in sandbox (no Docker/registry access to those services here). |
 
-## Deferred (planned, not yet built — do not mistake for done)
-- External LLM/TTS/avatar/text-to-video providers (verification gate docs/03 §5.5 still applies; needs API keys + budget approval).
-- MP4 rendering pipeline (FFmpeg/Remotion), Celery workers, Redis, object storage/MinIO, CDN — Docker files provided, unverified here.
-- PostgreSQL + pgvector hybrid retrieval (SQLite dev uses keyword/token resolution; `knowledge_chunks.embedding` reserved).
-- SSE chat streaming (current: request/response JSON), practice-question auto-generation, voice, SSO (Phase 7).
-- Phase 6 website-QA system (Playwright/Lighthouse scoring dashboard, TC-12) — next after deployment hardening.
-- Tailwind (frontend currently uses token-based `globals.css` implementing the docs/06 design tokens directly).
+## Still external-gated (cannot be completed from code alone)
+Real LLM/TTS/avatar/text-to-video accounts + pilot verification & budget approval (docs/03 §5.5) ·
+PostgreSQL/pgvector + Redis/Celery + S3/MinIO deployment verification on a Docker host ·
+university SSO IdP configuration · email/push notification providers · Playwright browser evidence for QA 6b ·
+real-user testing with consent (simulated/heuristic QA is labelled as such everywhere).
 
-## Demo accounts (seeded)
-All password `student1234`: student@ / instructor@ / tech@ / admin@labguide.local
+## Demo accounts (seeded, password `student1234`)
+student@ / instructor@ / tech@ / admin@labguide.local
 
 ## Run locally
-See root `README.md` (§Run).
+See root `README.md` (§Run). Backend: `uvicorn app.main:app --port 8000 --reload` (Python 3.11 venv).
+Frontend: `npm install && npm run dev` → http://localhost:3000.

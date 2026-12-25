@@ -6,14 +6,17 @@ can be plugged into ExplanationAgent later behind the same interfaces; until an 
 and the verification gate (docs/03 5.5) exist, the provider is 'rule-based-local' and
 responses say so honestly instead of faking AI output.
 """
+import math
 import re
 import uuid
+from collections import Counter
 
 from sqlalchemy import or_
 
 from .models import (
     HIGH_RISK_WARNING, AgentExecutionLog, ContentVersion, Equipment, Experiment,
-    ExperimentEquipment, Video, VideoGenerationJob, VideoScript, VideoStatusHistory,
+    ExperimentEquipment, KnowledgeChunk, KnowledgeSource, Notification, User, Video,
+    VideoGenerationJob, VideoScript, VideoStatusHistory,
     VideoSubtitle, equipment_safety_hash, experiment_safety_hash,
 )
 
@@ -326,6 +329,23 @@ def build_script_scenes(eq: Equipment, exp: Experiment | None, language: str,
                          "Check yourself: What is this equipment for? Which PPE is required? "
                          "What is the working principle? When must you stop and call lab staff?",
                          "Review questions"))
+    if version_type == "long":
+        if exp is not None and exp.common_mistakes:
+            deep_bits = " ".join(
+                (str(m.get("mistake", m)) + ": " + str(m.get("prevention", ""))) if isinstance(m, dict) else str(m)
+                for m in exp.common_mistakes)
+            deep_narration = ("Let's go deeper. " + deep_bits +
+                              " If your result differs from the expected result, check the approved "
+                              "procedure again — then ask your instructor.")
+        else:
+            deep_narration = (f"For the {nm}, always follow the approved record and stop for staff "
+                              "help if anything is unsure or unexpected.")
+        scenes.insert(6, _scene(7, "Deep Dive and Troubleshooting", "1-2 minutes",
+                                "Troubleshooting flowchart from approved common-mistakes content.",
+                                deep_narration,
+                                "Deep dive: troubleshooting approved mistakes"))
+        for i, s in enumerate(scenes, 1):
+            s["scene"] = i
     if version_type == "short":
         scenes = [s for s in scenes if s["scene"] in (1, 2, 4, 7)]
         for i, s in enumerate(scenes, 1):
@@ -393,8 +413,9 @@ def decide_video(db, equipment_id, experiment_id, language, version_type="standa
     return {"decision": "none", "can_generate_new": True}
 
 
-def create_script_video(db, user_id, equipment_id, experiment_id, language, version_type="standard") -> dict:
-    """Generate (Route-A). Re-checks the library first - the only generation gate."""
+def run_generation_core(db, user_id, equipment_id, experiment_id, language, version_type="standard") -> dict:
+    """Route-A generation core (no job bookkeeping - see jobs.py / wrapper below).
+    Re-checks the library first - the only generation gate."""
     existing = _active_exact(db, equipment_id, experiment_id, language, version_type)
     if existing:
         existing.times_served = (existing.times_served or 0) + 1
@@ -412,17 +433,12 @@ def create_script_video(db, user_id, equipment_id, experiment_id, language, vers
                 "safety": safety}
     scenes = build_script_scenes(eq, exp, language, version_type)
     verdict = validate_safety_content(eq, exp, scenes)
-    job = VideoGenerationJob(equipment_id=equipment_id, experiment_id=experiment_id,
-                             language=language, version_type=version_type,
-                             backend="route-a-script", created_by=user_id)
-    db.add(job)
-    db.flush()
     if not verdict["ok"]:
-        job.status = "failed"
-        job.error = "; ".join(verdict["problems"])
+        log_agent(db, "SafetyValidationAgent", "generation_blocked",
+                  details={"problems": verdict["problems"]})
         db.commit()
         return {"decision": "script_fallback", "reason": "safety_validation_failed",
-                "problems": verdict["problems"], "job_id": str(job.id)}
+                "problems": verdict["problems"]}
     script = VideoScript(equipment_id=equipment_id, experiment_id=experiment_id,
                          language=language, version_type=version_type, scenes=scenes)
     db.add(script)
@@ -439,12 +455,53 @@ def create_script_video(db, user_id, equipment_id, experiment_id, language, vers
     db.add(VideoSubtitle(video_id=video.id, language=language, vtt_content=_vtt_from_scenes(scenes, language)))
     video.history.append(VideoStatusHistory(from_status="", to_status="active",
                                             reason="created by Route-A script generation (renderer: script fallback in dev; see docs/03 5.5)"))
-    job.video_id = video.id
-    job.status = "completed"
+    if user_id:
+        notify(db, [user_id], "Lesson ready",
+               f"Your {language} lesson for {eq.code} is ready in the Video Library.",
+               link=f"/videos/{video.id}", kind="video_ready")
     log_agent(db, "VideoGenerationAgent", "script_created", details={"video_id": str(video.id)})
     db.commit()
     db.refresh(video)
-    return {"decision": "created", "video": video_out(video), "job_id": str(job.id), "scenes": scenes}
+    return {"decision": "created", "video": video_out(video), "scenes": scenes}
+
+
+def create_script_video(db, user_id, equipment_id, experiment_id, language, version_type="standard") -> dict:
+    """Synchronous generation with job bookkeeping (used by chat + sync API)."""
+    # Fast path: duplicate prevention must not even create a job record churn.
+    existing = _active_exact(db, equipment_id, experiment_id, language, version_type)
+    if existing:
+        return run_generation_core(db, user_id, equipment_id, experiment_id, language, version_type)
+    job = VideoGenerationJob(equipment_id=equipment_id, experiment_id=experiment_id,
+                             language=language, version_type=version_type,
+                             backend="route-a-script", created_by=user_id, status="running")
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    result = run_generation_core(db, user_id, equipment_id, experiment_id, language, version_type)
+    job = db.query(VideoGenerationJob).filter(VideoGenerationJob.id == job.id).first()
+    if result.get("decision") in ("created", "serve"):
+        job.status = "completed"
+        if (result.get("video") or {}).get("id"):
+            job.video_id = uuid.UUID(result["video"]["id"])
+    elif result.get("decision") == "blocked_missing_safety":
+        job.status = "failed"
+        job.error = result.get("reason", "")
+    else:
+        job.status = "script_fallback"
+        job.error = result.get("reason", "")
+    db.commit()
+    result["job_id"] = str(job.id)
+    return result
+
+
+def create_generation_job(db, user_id, equipment_id, experiment_id, language, version_type="standard") -> VideoGenerationJob:
+    job = VideoGenerationJob(equipment_id=equipment_id, experiment_id=experiment_id,
+                             language=language, version_type=version_type,
+                             backend="route-a-script", created_by=user_id, status="pending")
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
 
 
 def invalidate_videos_for(db, equipment_id=None, experiment_id=None, reason="content version changed", actor_id=None):
@@ -475,3 +532,223 @@ def record_content_version(db, entity_type, entity, actor_id, snapshot):
     db.add(ContentVersion(entity_type=entity_type, entity_id=entity.id, version=entity.current_version,
                           safety_hash=h, snapshot=snapshot, created_by=actor_id))
     return h
+
+
+# ---------------------------------------------------------------- notifications
+def notify(db, user_ids, title, body="", link="", kind="info"):
+    """Create in-app notifications. Accepts user UUIDs or User objects; skips falsy ids."""
+    rows = []
+    for uid in user_ids or []:
+        if uid is None:
+            continue
+        uid = getattr(uid, "id", uid)
+        rows.append(Notification(user_id=uid, title=title, body=body, link=link, kind=kind))
+        db.add(rows[-1])
+    return rows
+
+
+def notify_admins(db, title, body="", link="", kind="system"):
+    targets = [u for u in db.query(User).all()
+               if {r.name for r in u.roles} & {"platform_admin", "content_admin"}]
+    return notify(db, [u.id for u in targets], title, body, link, kind)
+
+
+# ---------------------------------------------------------------- practice questions
+def build_questions(eq: Equipment, exp: Experiment | None = None) -> list:
+    """Deterministic practice questions generated ONLY from approved DB fields."""
+    safety = safety_block(eq)
+    qs = []
+    src = {"equipment_code": eq.code, "equipment_version": eq.current_version,
+           "experiment_code": exp.code if exp else None,
+           "experiment_version": exp.current_version if exp else None}
+    ppe_opts = list(safety["ppe"]) + ["No PPE is needed", "Only regular clothes"]
+    qs.append({"id": "ppe", "question": f"What PPE is required for the {eq.name_en}?",
+               "options": list(dict.fromkeys(ppe_opts)),
+               "answer": ", ".join(safety["ppe"]) if safety["ppe"] else None,
+               "explanation": ("PPE is not recorded in the approved database yet — ask your instructor/lab technician."
+                               if not safety["ppe"] else "This is the PPE list from the approved safety record."),
+               "source": src})
+    qs.append({"id": "purpose", "question": f"What is the {eq.name_en} used for?",
+               "options": [eq.description, f"Only for measuring temperature in the {eq.category} lab",
+                           "It is decorative equipment with no lab function"],
+               "answer": eq.description,
+               "explanation": "Purpose taken from the approved equipment record.", "source": src})
+    if eq.safety_level == "high":
+        qs.append({"id": "high-risk", "question": f"The {eq.name_en} is HIGH risk. What must happen before operating it?",
+                   "options": [HIGH_RISK_WARNING, "A student may operate it alone if experienced",
+                               "Only the warning light needs checking"],
+                   "answer": HIGH_RISK_WARNING, "explanation": "High-risk supervision rule from the approved record.",
+                   "source": src})
+    if eq.working_principle:
+        qs.append({"id": "principle", "question": f"Which statement best describes the working principle of the {eq.name_en}?",
+                   "options": [eq.working_principle[:400],
+                               "It works by magnetic levitation with no moving parts",
+                               "Its parts are unrelated to its function"],
+                   "answer": eq.working_principle[:400],
+                   "explanation": "Working principle from the approved record.", "source": src})
+    if exp is not None:
+        qs.append({"id": "objective", "question": f"What is the objective of '{exp.name}'?",
+                   "options": [exp.objective, "To skip the safety checks",
+                               "To use equipment not listed in the experiment"],
+                   "answer": exp.objective, "explanation": "Objective from the approved experiment record.",
+                   "source": src})
+        if exp.expected_results:
+            qs.append({"id": "expected", "question": "What result is expected in this experiment?",
+                       "options": [exp.expected_results, "No observable change is ever expected",
+                                   "The equipment should be opened while running"],
+                       "answer": exp.expected_results,
+                       "explanation": "Expected results from the approved record.", "source": src})
+        why_steps = [s for s in (exp.steps or []) if s.why]
+        if why_steps:
+            s = why_steps[-1]
+            qs.append({"id": "why-step", "question": f"Why do we do this step: '{s.title}'?",
+                       "options": [s.why, "To finish faster by skipping checks",
+                                   "Because the manual says so with no reason"],
+                       "answer": s.why,
+                       "explanation": f"Step {s.sort_order} rationale from the approved procedure.",
+                       "source": src})
+    return qs
+
+
+# ---------------------------------------------------------------- knowledge indexing + hybrid search
+_TOKEN_RE = re.compile(r"[a-z0-9\u0600-\u06FF]+")
+
+
+def _tokens(text: str):
+    return [t for t in _TOKEN_RE.findall((text or "").lower()) if len(t) > 1]
+
+
+def _chunk_text(title, body, limit=1200):
+    text = f"{title}. {body or ''}".strip()
+    return text[:limit]
+
+
+def index_equipment(db, eq: Equipment):
+    db.query(KnowledgeChunk).filter(KnowledgeChunk.source_type == "equipment",
+                                    KnowledgeChunk.source_id == eq.id).delete(synchronize_session=False)
+    safety = safety_block(eq)
+    texts = [
+        (f"{eq.code} {eq.name_en} {eq.name_ur or ''} {eq.category}",
+         f"{eq.description} Working principle: {eq.working_principle} "
+         f"Safety level {eq.safety_level}. PPE: {', '.join(safety['ppe'])}. Hazards: {safety['hazards']}"),
+    ]
+    for c in eq.components:
+        texts.append((f"{eq.code} part: {c.name}", f"{c.function} Why it matters: {c.why_it_matters}"))
+    for title, body in texts:
+        db.add(KnowledgeChunk(source_type="equipment", source_id=eq.id, source_code=eq.code,
+                              content_version=eq.current_version, language="en",
+                              text=_chunk_text(title, body)))
+    db.commit()
+
+
+def index_experiment(db, exp: Experiment):
+    db.query(KnowledgeChunk).filter(KnowledgeChunk.source_type == "experiment",
+                                    KnowledgeChunk.source_id == exp.id).delete(synchronize_session=False)
+    steps_text = " ".join(f"Step {s.sort_order} {s.title}: {s.detail} Why: {s.why} Safety: {s.safety_note}"
+                          for s in (exp.steps or []))
+    db.add(KnowledgeChunk(
+        source_type="experiment", source_id=exp.id, source_code=exp.code,
+        content_version=exp.current_version, language="en",
+        text=_chunk_text(f"{exp.code} {exp.name}",
+                         f"Objective: {exp.objective} Materials: {exp.materials} Procedure: {steps_text} "
+                         f"Expected results: {exp.expected_results} Calculations: {exp.calculations} "
+                         f"Formulas: {exp.formulas} Safety: {exp.safety_notes} Common mistakes: {exp.common_mistakes}")))
+    db.commit()
+
+
+def index_document(db, source: KnowledgeSource, text: str, language="en"):
+    """Chunk an approved uploaded document (paragraphs -> chunks) for retrieval."""
+    db.query(KnowledgeChunk).filter(KnowledgeChunk.source_type == "document",
+                                    KnowledgeChunk.source_id == source.id).delete(synchronize_session=False)
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text or "") if p.strip()] or [text or ""]
+    n = 0
+    for p in paras:
+        for i in range(0, len(p), 1000):
+            db.add(KnowledgeChunk(source_type="document", source_id=source.id,
+                                  source_code=source.title or source.filename,
+                                  content_version=1, language=language,
+                                  text=_chunk_text(source.title or source.filename, p[i:i + 1000])))
+            n += 1
+    db.commit()
+    return n
+
+
+def index_all_published(db):
+    if db.query(KnowledgeChunk).count():
+        return 0
+    n = 0
+    for eq in db.query(Equipment).filter(Equipment.status == "published").all():
+        index_equipment(db, eq); n += 1
+    for exp in db.query(Experiment).filter(Experiment.status == "published").all():
+        index_experiment(db, exp); n += 1
+    return n
+
+
+def search_knowledge(db, query: str, limit: int = 8) -> list:
+    """Hybrid retrieval over approved chunks: TF-IDF keyword cosine + name/code boosts,
+    fused with Reciprocal Rank Fusion. (Production Postgres deployment swaps the
+    second branch for pgvector dense search - see migrations/001_pgvector.sql;
+    the fusion contract and citations stay identical.)"""
+    q_tokens = _tokens(query)
+    if not q_tokens:
+        return []
+    chunks = db.query(KnowledgeChunk).all()
+    if not chunks:
+        return []
+    # IDF over the chunk corpus
+    df = Counter()
+    tokenized = []
+    for ch in chunks:
+        toks = _tokens(ch.text + " " + (ch.source_code or ""))
+        tokenized.append(toks)
+        for t in set(toks):
+            df[t] += 1
+    n = len(chunks)
+    def idf(t):
+        return math.log(1 + n / (1 + df.get(t, 0)))
+    q_vec = Counter({t: idf(t) for t in set(q_tokens)})
+    q_norm = math.sqrt(sum(v * v for v in q_vec.values())) or 1.0
+    ql = (query or "").lower()
+    keyword_ranked = []
+    for ch, toks in zip(chunks, tokenized):
+        tf = Counter(toks)
+        score = sum(q_vec[t] * (1 + math.log1p(tf.get(t, 0))) * idf(t) for t in q_vec if tf.get(t))
+        norm = math.sqrt(sum((1 + math.log1p(c)) ** 2 * idf(t) ** 2 for t, c in tf.items())) or 1.0
+        cos = score / (q_norm * norm) if score else 0.0
+        boost = 0.0
+        if ch.source_code and ch.source_code.lower() in ql:
+            boost = 0.5
+        keyword_ranked.append((cos + boost, ch))
+    keyword_ranked.sort(key=lambda x: -x[0])
+    # Dense-ish branch: character-3-gram cosine (dev stand-in for embeddings;
+    # clearly labelled so nobody mistakes it for pgvector semantic search).
+    def grams(s):
+        s = (s or "").lower()
+        return Counter(s[i:i + 3] for i in range(len(s) - 2))
+    qg = grams(query)
+    qg_norm = math.sqrt(sum(v * v for v in qg.values())) or 1.0
+    dense_ranked = []
+    for ch in chunks:
+        cg = grams(ch.text)
+        dot = sum(qg[g] * cg.get(g, 0) for g in qg)
+        cnorm = math.sqrt(sum(v * v for v in cg.values())) or 1.0
+        dense_ranked.append((dot / (qg_norm * cnorm), ch))
+    dense_ranked.sort(key=lambda x: -x[0])
+    rrf = {}
+    for rank, branch in enumerate((keyword_ranked, dense_ranked), start=1):
+        for i, (_, ch) in enumerate(branch):
+            if i >= 30:
+                break
+            rrf[ch.id] = rrf.get(ch.id, 0) + 1.0 / (60 + i + 1)
+    by_id = {ch.id: ch for ch in chunks}
+    by_id_score = {ch.id: s for s, ch in keyword_ranked}
+    out = []
+    for cid, fused in sorted(rrf.items(), key=lambda kv: -kv[1])[:limit]:
+        ch = by_id[cid]
+        out.append({"chunk_id": str(ch.id), "source_type": ch.source_type,
+                    "source_code": ch.source_code, "content_version": ch.content_version,
+                    "language": ch.language, "text": ch.text[:600],
+                    "keyword_score": round(by_id_score.get(cid, 0.0), 4),
+                    "fusion_score": round(fused, 4),
+                    "retrieval": "hybrid-tfidf+charngram-rrf (dev); pgvector in Postgres deployment"})
+    return out

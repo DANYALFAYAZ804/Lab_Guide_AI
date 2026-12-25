@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app.db import Base, engine, SessionLocal
 from app.main import app
 from app.seed import seed
+from app.services import index_all_published
 
 
 @pytest.fixture(scope="session")
@@ -19,6 +20,7 @@ def client():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     seed(db)
+    index_all_published(db)
     db.close()
     return TestClient(app)
 

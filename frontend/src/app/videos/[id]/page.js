@@ -1,8 +1,10 @@
 "use client";
 import { use, useEffect, useState } from "react";
 import Link from "next/link";
-import { api, post } from "../../../lib/api";
+import { api, downloadFile, post } from "../../../lib/api";
 import SafetyCard from "../../../components/SafetyCard";
+import SpeakButton from "../../../components/SpeakButton";
+import Quiz from "../../../components/Quiz";
 
 export default function VideoDetail({ params }) {
   const { id } = use(params);
@@ -40,6 +42,13 @@ export default function VideoDetail({ params }) {
           This is a complete <strong>script + storyboard</strong> lesson record. Rendered video (MP4) is not enabled in this
           environment, and the system does not pretend otherwise. In production, verified rendering fills this same record.
         </div>)}
+      <div className="row" style={{ marginTop: 14 }}>
+        <SpeakButton text={(d.scenes || []).map((s) => `${s.title}. ${s.narration}`).join(" ")} language={d.language} label="🔊 Listen to narration" />
+        <button className="btn secondary" onClick={() => downloadFile(`/api/videos/${d.id}/script.json`, `labguide-${d.equipment_code}-script.json`)}>⬇ Script JSON</button>
+        {(d.subtitles || []).map((s) => (
+          <button key={s.language} className="btn secondary" onClick={() => downloadFile(`/api/videos/${d.id}/subtitles.vtt?lang=${s.language}`, `subtitles-${s.language}.vtt`)}>⬇ Subtitles {s.language}</button>
+        ))}
+      </div>
       {exp.safety && <SafetyCard safety={exp.safety} equipmentCode={d.equipment_code} />}
       <h2 className="sec">Storyboard &amp; narration script</h2>
       {(d.scenes || []).map((s) => (
@@ -54,6 +63,7 @@ export default function VideoDetail({ params }) {
       {(d.subtitles || []).map((s) => (
         <details key={s.language}><summary><strong>Subtitles / transcript — {s.language}</strong> (WebVTT)</summary>
           <pre className="vtt">{s.vtt}</pre></details>))}
+      {d.experiment_code && <Quiz fetchPath={`/api/experiments/${d.experiment_code}/questions`} title="Review questions for this lesson" />}
       {exp.equipment && <><h2 className="sec">About the equipment</h2><p>{exp.equipment.description}</p>
         {exp.equipment.working_principle && <p><strong>Working principle:</strong> {exp.equipment.working_principle}</p>}</>}
     </>

@@ -3,6 +3,7 @@ import { use, useEffect, useState } from "react";
 import Link from "next/link";
 import { api, post } from "../../../lib/api";
 import SafetyCard from "../../../components/SafetyCard";
+import Quiz from "../../../components/Quiz";
 
 export default function EquipmentDetail({ params }) {
   const { code } = use(params);
@@ -33,6 +34,7 @@ export default function EquipmentDetail({ params }) {
       {specs.length ? <table><tbody>{specs.map(([k, v]) => <tr key={k}><td><strong>{k}</strong></td><td>{String(v)}</td></tr>)}</tbody></table>
         : <div className="disclose">Specifications are not recorded in the approved database yet for this equipment. Ask your instructor/lab technician — disclosed rather than guessed.</div>}
       <h2 className="sec">Known as</h2><p>{(d.aliases || []).join(", ") || "—"}</p>
+      <Quiz fetchPath={`/api/equipment/${d.code}/questions`} title="Practice questions — check yourself" />
       <h2 className="sec">Related experiments</h2>
       {d.experiments && d.experiments.length ? <div className="grid">{d.experiments.map((x) => (
         <Link className="card" key={x.code} href={`/experiments/${x.code}`} style={{ color: "inherit" }}><h3>{x.name}</h3><p className="sourcechip">{x.code} v{x.version}</p></Link>))}

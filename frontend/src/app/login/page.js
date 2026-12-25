@@ -14,7 +14,7 @@ export default function LoginPage() {
     e.preventDefault(); setBusy(true); setErr("");
     try {
       const r = await post("/api/auth/login", { email, password });
-      setSession(r.access_token, r.user);
+      setSession(r.access_token, r.user, r.refresh_token);
       router.push("/dashboard");
     } catch (e2) { setErr(e2.message); } finally { setBusy(false); }
   }
