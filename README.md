@@ -12,11 +12,15 @@ blocked in backend logic and by a database unique index).
 
 - **Phase 1 — Product blueprint:** complete in [`docs/`](docs/README.md) (PRD, architecture,
   database/API design, multi-agent AI, video/safety governance, UI/UX, website-QA, roadmap, costs).
-- **Phase 2–4 MVP core — implemented & tested** on this branch: FastAPI backend + Next.js frontend,
-  auth/RBAC, catalogue, grounded assistant (rule-based local engine — no external LLM configured),
-  Video Library with duplicate prevention, script/storyboard lessons with subtitles, admin version
-  publishing with video invalidation. Honest implemented-vs-deferred map: [`docs/10-BUILD-STATUS.md`](docs/10-BUILD-STATUS.md).
-  - Backend tests: **17 passed** (critical cases TC-01…TC-11). Frontend production build passes.
+- **Phases 2–8 — built at code level** on this branch: FastAPI backend + Next.js frontend (19 routes),
+  auth/RBAC with rotating refresh tokens, catalogue + draft→review→publish content workflow, grounded
+  assistant with SSE streaming, EN/Urdu/Roman-Urdu handling and browser voice, hybrid knowledge search
+  with staff document uploads, Video Library with duplicate prevention + background jobs + script/subtitle
+  downloads, practice questions, notifications, admin users/settings/reports, provider gateway
+  (LLM/TTS/render — used only when configured **and** pilot-verified), and the Phase-6 website-QA system
+  (live audit runner, 0–100 scoring, findings → fix → verify). Honest implemented-vs-external-gated map:
+  [`docs/10-BUILD-STATUS.md`](docs/10-BUILD-STATUS.md).
+  - Backend tests: **33 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites). Frontend build passes.
 
 ## Run (local dev)
 
@@ -39,8 +43,9 @@ Tests: `cd backend && .venv/bin/python -m pytest tests -q`
 
 ## Production shape
 
-`docker-compose.yml` (PostgreSQL 16 + Redis + MinIO + API + web) is provided for the production
-deployment in `docs/08` Part 24 / `docs/05`. It was **not** exercised in the agent sandbox
-(no Docker there) — verify on a Docker host before relying on it. Not yet built: external
-LLM/TTS/avatar providers (behind the docs/03 verification gate), MP4 rendering workers,
-PostgreSQL/pgvector hybrid retrieval, and the Phase-6 website-QA system.
+`docker-compose.yml` (pgvector PostgreSQL 16 + Redis + MinIO + API + web) is provided for the production
+deployment in `docs/08` Part 24 / `docs/05`, with `backend/migrations/001_pgvector.sql` for hybrid
+retrieval on Postgres. It was **not** exercised in the agent sandbox (no Docker there) — verify on a
+Docker host before relying on it. Still external-gated (needs accounts/budget/IdP, see docs/10):
+live LLM/TTS/avatar providers (adapters + verification gates are built), MP4 rendering with a verified
+TTS voice, Celery/Redis workers, university SSO, and Playwright-grade browser evidence for QA 6b.

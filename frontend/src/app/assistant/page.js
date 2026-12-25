@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { api, getToken, post } from "../../lib/api";
 import SafetyCard from "../../components/SafetyCard";
+import SpeakButton from "../../components/SpeakButton";
 
 const LANGS = [
   ["en", "English"], ["ur", "اردو"], ["roman-ur", "Roman Urdu"],
@@ -39,12 +40,72 @@ export default function AssistantPage() {
     if (!id) return;
     setBusy(true); setErr("");
     if (body.text) setMessages((m) => [...m, { role: "student", content: body.text, payload: {} }]);
+    // Provisional assistant bubble filled by SSE tokens, replaced by the done payload.
+    setMessages((m) => [...m, { role: "assistant", content: "", payload: {}, streaming: true }]);
+    const appendToken = (txt) => setMessages((m) => {
+      const copy = [...m]; const last = copy[copy.length - 1];
+      copy[copy.length - 1] = { ...last, content: last.content + txt };
+      return copy;
+    });
+    const replaceLast = (msg) => setMessages((m) => {
+      const copy = [...m]; copy[copy.length - 1] = msg; return copy;
+    });
     try {
-      const r = await post(`/api/conversations/${id}/messages`, body);
-      setMessages((m) => [...m, r.message]);
-      if (r.message.language) setLang(r.message.language);
+      const res = await fetch(`/api/conversations/${id}/messages/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok || !res.body) throw new Error("stream unavailable");
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = ""; let doneMsg = null;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
+          const ev = (/^event: (.+)$/m.exec(block) || [])[1];
+          const dataLine = (/^data: (.+)$/m.exec(block) || [])[1];
+          if (!dataLine) continue;
+          const data = JSON.parse(dataLine);
+          if (ev === "token") appendToken(data.text || "");
+          if (ev === "done") doneMsg = data.message;
+        }
+      }
+      if (!doneMsg) throw new Error("stream ended early");
+      replaceLast(doneMsg);
+      if (doneMsg.language) setLang(doneMsg.language);
       setPickedExp(null);
-    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+    } catch (e) {
+      // Fallback: normal JSON endpoint (student text already shown locally; server stores its own copy).
+      try {
+        const r = await post(`/api/conversations/${id}/messages`, body);
+        replaceLast(r.message);
+        if (r.message.language) setLang(r.message.language);
+        setPickedExp(null);
+      } catch (e2) {
+        setMessages((m) => m.slice(0, -1));
+        setErr(e2.message);
+      }
+    } finally { setBusy(false); }
+  }
+
+  const [listening, setListening] = useState(false);
+  function toggleMic() {
+    const SR = typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition);
+    if (!SR) { setErr("Voice input is not supported in this browser (try Chrome)."); return; }
+    if (listening) { setListening(false); return; }
+    const rec = new SR();
+    rec.lang = lang === "ur" ? "ur-PK" : "en-US";
+    rec.interimResults = false;
+    rec.onresult = (ev) => { const t = ev.results[0][0].transcript; setInput(t); setListening(false); };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+    rec.start();
+    setListening(true);
   }
 
   function onSubmit(e) {
@@ -63,12 +124,14 @@ export default function AssistantPage() {
       <h1 className="page">🤖 Lab Assistant</h1>
       <p className="muted">Answers come from the approved lab database first. Try:
         “centrifuge ka working principle batao”, “tell me about the microscope”, or ask me to bypass a safety step (I’ll refuse, safely).</p>
-      <p className="muted">Provider: rule-based local engine (no external LLM configured in this environment) — responses state their sources.</p>
+      <p className="muted">Grounded in the approved database with streamed answers (SSE). An external LLM is used for general concepts only when configured &amp; pilot-verified — otherwise the local rule-based engine answers and says so.</p>
       {err && <div className="err">{err}</div>}
       <div aria-live="polite">
         {messages.map((m, i) => (
           <div key={i} className={`msg ${m.role} ${m.payload?.type || ""}`}>
             <p style={{ margin: 0, whiteSpace: "pre-wrap" }}>{m.content}</p>
+            {m.role === "assistant" && m.content && !m.streaming && (
+              <div style={{ marginTop: 8 }}><SpeakButton text={m.content} language={m.language || lang} /></div>)}
             <Payload
               payload={m.payload || {}}
               onAction={(body) => send(body)}
@@ -86,6 +149,9 @@ export default function AssistantPage() {
         <div className="row">
           <input id="chat-input" style={{ flex: 1 }} value={input} onChange={(e) => setInput(e.target.value)}
             placeholder="e.g. centrifuge ka working principle batao, video chahiye" />
+          <button type="button" className="btn secondary" onClick={toggleMic} aria-pressed={listening}>
+            {listening ? "⏹ Listening…" : "🎤 Speak"}
+          </button>
           <button className="btn" disabled={busy || !cid}>Send</button>
         </div>
       </form>

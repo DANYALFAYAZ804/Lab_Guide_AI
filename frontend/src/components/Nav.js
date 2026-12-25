@@ -12,6 +12,7 @@ export default function Nav() {
     return () => window.removeEventListener("storage", on);
   }, []);
   const isAdmin = user && (user.roles || []).some((r) => ["content_admin", "platform_admin", "instructor", "technician"].includes(r));
+  const isQaAdmin = user && (user.roles || []).some((r) => ["content_admin", "platform_admin"].includes(r));
   return (
     <header className="topbar">
       <div className="topbar-in">
@@ -23,7 +24,10 @@ export default function Nav() {
           <Link href="/experiments">Experiments</Link>
           <Link href="/videos">Video Library</Link>
           <Link href="/assistant">Ask Assistant</Link>
+          <Link href="/knowledge">Knowledge</Link>
+          {user && <Link href="/notifications">Notifications</Link>}
           {isAdmin && <Link href="/admin">Admin</Link>}
+          {isQaAdmin && <Link href="/qa">Website QA</Link>}
           <span className="spacer" />
           {user ? (
             <>

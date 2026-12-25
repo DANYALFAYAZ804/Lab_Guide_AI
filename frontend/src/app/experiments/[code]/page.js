@@ -3,6 +3,7 @@ import { use, useEffect, useState } from "react";
 import Link from "next/link";
 import { api, post } from "../../../lib/api";
 import SafetyCard from "../../../components/SafetyCard";
+import Quiz from "../../../components/Quiz";
 
 export default function ExperimentDetail({ params }) {
   const { code } = use(params);
@@ -37,6 +38,7 @@ export default function ExperimentDetail({ params }) {
       {d.common_mistakes && d.common_mistakes.length > 0 && <><h2 className="sec">Common mistakes</h2>
         <table><thead><tr><th>Mistake</th><th>Cause</th><th>Prevention</th></tr></thead>
         <tbody>{d.common_mistakes.map((m, i) => <tr key={i}><td>{m.mistake}</td><td>{m.cause}</td><td>{m.prevention}</td></tr>)}</tbody></table></>}
+      <Quiz fetchPath={`/api/experiments/${d.code}/questions`} title="Practice questions — check yourself" />
       <h2 className="sec">Equipment used</h2>
       <div className="grid">{(d.equipment || []).map((e) => (
         <Link className="card" key={e.code} href={`/equipment/${e.code}`} style={{ color: "inherit" }}><h3>{e.name_en}</h3><p>{e.role} · {e.quantity_note}</p></Link>))}

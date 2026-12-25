@@ -1,0 +1,12 @@
+# Optional production integrations (docs/08 Part 24, docs/03 5.5).
+# NOT installed by default; each is enabled only after its verification gate.
+# Background jobs on Redis:
+celery[redis]
+# Free neural TTS (Microsoft Edge voices incl. Urdu ur-PK-*; Roman Urdu has no native voice):
+edge-tts
+# Bundled ffmpeg binary for the Route-A MP4 renderer (system ffmpeg also works):
+imageio-ffmpeg
+# Pillow for rendering lesson slides to images:
+Pillow
+# PostgreSQL driver for the production DATABASE_URL:
+psycopg2-binary

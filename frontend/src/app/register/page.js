@@ -13,7 +13,7 @@ export default function RegisterPage() {
     e.preventDefault(); setBusy(true); setErr("");
     try {
       const r = await post("/api/auth/register", form);
-      setSession(r.access_token, r.user);
+      setSession(r.access_token, r.user, r.refresh_token);
       router.push("/labs");
     } catch (e2) { setErr(e2.message); } finally { setBusy(false); }
   }

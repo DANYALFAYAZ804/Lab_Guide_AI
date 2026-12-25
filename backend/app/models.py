@@ -378,6 +378,99 @@ class SystemSetting(Base):
     value = Column(JSON, default={})
 
 
+class RefreshToken(Base):
+    """Rotating refresh-token records (hashed jti lookup, revocation on rotation/logout)."""
+    __tablename__ = "refresh_tokens"
+    jti = Column(String(64), primary_key=True)
+    user_id = guid_col(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    token_hash = Column(String(64), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+    id = guid_col(primary_key=True)
+    user_id = guid_col(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title = Column(String(255), default="")
+    body = Column(Text, default="")
+    link = Column(String(255), default="")
+    kind = Column(String(50), default="info")  # video_ready|content_published|video_flagged|system
+    is_read = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
+class KnowledgeSource(Base):
+    """Staff-uploaded approved documents (txt/md in MVP) that get chunked for retrieval."""
+    __tablename__ = "knowledge_sources"
+    id = guid_col(primary_key=True)
+    title = Column(String(255), default="")
+    filename = Column(String(255), default="")
+    content_type = Column(String(100), default="")
+    language = Column(String(10), default="en")
+    uploaded_by = guid_col(ForeignKey("users.id"), nullable=True)
+    status = Column(String(20), default="active")  # active|archived
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
+class WebsiteAuditSession(Base):
+    __tablename__ = "website_audit_sessions"
+    id = guid_col(primary_key=True)
+    base_url = Column(String(500), default="")
+    status = Column(String(20), default="running")  # running|completed|failed
+    score_total = Column(Integer, nullable=True)
+    scores = Column(JSON, default=dict)
+    created_by = guid_col(ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class WebsiteAuditFinding(Base):
+    __tablename__ = "website_audit_findings"
+    id = guid_col(primary_key=True)
+    session_id = guid_col(ForeignKey("website_audit_sessions.id", ondelete="CASCADE"), nullable=False)
+    category = Column(String(80), default="")
+    title = Column(String(255), default="")
+    description = Column(Text, default="")
+    page = Column(String(500), default="")
+    component = Column(String(255), default="")
+    severity = Column(String(20), default="medium")  # critical|high|medium|low
+    confidence = Column(String(20), default="medium")  # high|medium|low
+    recommendation = Column(Text, default="")
+    status = Column(String(30), default="open")  # open|resolved
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
+class IssueEvidence(Base):
+    __tablename__ = "issue_evidence"
+    id = guid_col(primary_key=True)
+    finding_id = guid_col(ForeignKey("website_audit_findings.id", ondelete="CASCADE"), nullable=False)
+    kind = Column(String(50), default="url")  # url|timing|html_snapshot|api
+    url = Column(String(500), default="")
+    detail = Column(Text, default="")
+
+
+class FixSuggestion(Base):
+    __tablename__ = "fix_suggestions"
+    id = guid_col(primary_key=True)
+    finding_id = guid_col(ForeignKey("website_audit_findings.id", ondelete="CASCADE"), nullable=False)
+    suggestion = Column(Text, default="")
+    status = Column(String(20), default="proposed")  # proposed|applied
+    created_by = guid_col(ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
+class VerificationResult(Base):
+    __tablename__ = "verification_results"
+    id = guid_col(primary_key=True)
+    finding_id = guid_col(ForeignKey("website_audit_findings.id", ondelete="CASCADE"), nullable=False)
+    session_id = guid_col(ForeignKey("website_audit_sessions.id"), nullable=True)
+    passed = Column(Boolean, default=False)
+    notes = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
 HIGH_RISK_WARNING = ("This equipment must only be operated under the supervision of an instructor "
                      "or authorized lab technician.")
 

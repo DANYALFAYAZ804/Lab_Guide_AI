@@ -15,7 +15,8 @@ from .models import User
 
 SECRET = os.environ.get("JWT_SECRET", "dev-only-change-me-labs")
 ALGORITHM = "HS256"
-ACCESS_MINUTES = 60 * 12  # pilot convenience; tighten in production config
+ACCESS_MINUTES = int(os.environ.get("ACCESS_TOKEN_MINUTES", "60"))
+REFRESH_DAYS = int(os.environ.get("REFRESH_TOKEN_DAYS", "7"))
 PBKDF2_ROUNDS = 600_000
 
 
@@ -37,11 +38,70 @@ def verify_password(password: str, stored: str) -> bool:
 def create_token(user: User) -> str:
     now = datetime.now(timezone.utc)
     payload = {
-        "sub": str(user.id), "email": user.email,
+        "sub": str(user.id), "email": user.email, "type": "access",
+        "jti": secrets.token_hex(16),
         "roles": [r.name for r in user.roles],
         "iat": int(now.timestamp()), "exp": int((now + timedelta(minutes=ACCESS_MINUTES)).timestamp()),
     }
     return jwt.encode(payload, SECRET, algorithm=ALGORITHM)
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def create_refresh_token(db, user: User):
+    """Issue a rotating refresh token; only its hash is stored. Returns (token, record)."""
+    from .models import RefreshToken
+    now = datetime.now(timezone.utc)
+    exp_dt = now + timedelta(days=REFRESH_DAYS)
+    jti = secrets.token_hex(32)
+    payload = {"sub": str(user.id), "email": user.email, "type": "refresh", "jti": jti,
+               "iat": int(now.timestamp()), "exp": int(exp_dt.timestamp())}
+    token = jwt.encode(payload, SECRET, algorithm=ALGORITHM)
+    rec = RefreshToken(jti=jti, user_id=user.id, token_hash=_token_hash(token), expires_at=exp_dt)
+    db.add(rec)
+    return token, rec
+
+
+def decode_refresh_token(db, token: str):
+    """Validate a refresh token incl. revocation/rotation state. Raises ValueError."""
+    from .models import RefreshToken
+    payload = jwt.decode(token, SECRET, algorithms=[ALGORITHM])
+    if payload.get("type") != "refresh":
+        raise ValueError("not a refresh token")
+    rec = db.query(RefreshToken).filter(RefreshToken.jti == payload.get("jti")).first()
+    if not rec or rec.revoked or not hmac.compare_digest(rec.token_hash, _token_hash(token)):
+        raise ValueError("refresh token revoked or unknown")
+    if rec.expires_at is not None and rec.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+        raise ValueError("refresh token expired")
+    rec.revoked = True  # rotation: presented token is single-use
+    return payload, rec
+
+
+def revoke_refresh_token(db, token: str) -> bool:
+    try:
+        from .models import RefreshToken
+        payload = jwt.decode(token, SECRET, algorithms=[ALGORITHM])
+        rec = db.query(RefreshToken).filter(RefreshToken.jti == payload.get("jti")).first()
+        if rec:
+            rec.revoked = True
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def issue_token_pair(db, user: User):
+    access = create_token(user)
+    refresh, _ = create_refresh_token(db, user)
+    db.commit()
+    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer",
+            "user": {"id": str(user.id), "email": user.email, "full_name": user.full_name,
+                     "roles": [r.name for r in user.roles],
+                     "preferred_language": user.preferred_language,
+                     "department_id": str(user.department_id) if user.department_id else None,
+                     "laboratory_id": str(user.laboratory_id) if user.laboratory_id else None}}
 
 
 def decode_token(token: str) -> dict:
@@ -56,6 +116,8 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Sess
         payload = decode_token(creds.credentials)
     except jwt.PyJWTError:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
+    if payload.get("type") == "refresh":
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Refresh token cannot be used as an access token")
     user = db.query(User).filter(User.id == payload.get("sub")).first()
     if not user or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found or inactive")
