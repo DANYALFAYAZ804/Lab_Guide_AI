@@ -20,7 +20,12 @@ blocked in backend logic and by a database unique index).
   (LLM/TTS/render — used only when configured **and** pilot-verified), and the Phase-6 website-QA system
   (live audit runner, 0–100 scoring, findings → fix → verify). Honest implemented-vs-external-gated map:
   [`docs/10-BUILD-STATUS.md`](docs/10-BUILD-STATUS.md).
-  - Backend tests: **33 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites). Frontend build passes.
+  - Backend tests: **38 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites + 5 renderer tests).
+    Frontend build passes.
+  - **High-quality MP4 lessons** ([`docs/11-VIDEO-RENDERING.md`](docs/11-VIDEO-RENDERING.md)): approved
+    script → designed 1280×720 slides → per-scene neural narration → FFmpeg H.264/AAC segments with
+    loudness normalization and fades → duration QA → subtitles timed from the actual audio → signed-token
+    in-browser player. Falls back honestly to script/storyboard when ffmpeg/Pillow/TTS aren't ready.
 
 ## Run (local dev)
 
@@ -47,5 +52,6 @@ Tests: `cd backend && .venv/bin/python -m pytest tests -q`
 deployment in `docs/08` Part 24 / `docs/05`, with `backend/migrations/001_pgvector.sql` for hybrid
 retrieval on Postgres. It was **not** exercised in the agent sandbox (no Docker there) — verify on a
 Docker host before relying on it. Still external-gated (needs accounts/budget/IdP, see docs/10):
-live LLM/TTS/avatar providers (adapters + verification gates are built), MP4 rendering with a verified
-TTS voice, Celery/Redis workers, university SSO, and Playwright-grade browser evidence for QA 6b.
+live LLM/TTS/avatar providers (adapters + verification gates are built; the MP4 renderer is built and
+tested, neural voices need the `ENABLE_EDGE_TTS=1` pilot), Celery/Redis workers, university SSO, and
+Playwright-grade browser evidence for QA 6b.

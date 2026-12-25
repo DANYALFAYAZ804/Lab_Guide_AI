@@ -108,6 +108,23 @@ def decode_token(token: str) -> dict:
     return jwt.decode(token, SECRET, algorithms=[ALGORITHM])
 
 
+def create_playback_token(video_id) -> str:
+    """Short-lived signed URL token for <video>/<track> playback (browsers cannot
+    send Authorization headers on media elements). Scoped to ONE video, 10 min."""
+    now = datetime.now(timezone.utc)
+    payload = {"sub": str(video_id), "type": "playback",
+               "iat": int(now.timestamp()), "exp": int((now + timedelta(minutes=10)).timestamp())}
+    return jwt.encode(payload, SECRET, algorithm=ALGORITHM)
+
+
+def verify_playback_token(token: str, video_id) -> bool:
+    try:
+        payload = jwt.decode(token, SECRET, algorithms=[ALGORITHM])
+        return payload.get("type") == "playback" and payload.get("sub") == str(video_id)
+    except Exception:
+        return False
+
+
 bearer = HTTPBearer(auto_error=True)
 
 
@@ -122,6 +139,23 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Sess
     if not user or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found or inactive")
     return user
+
+
+bearer_optional = HTTPBearer(auto_error=False)
+
+
+def current_user_optional(creds: HTTPAuthorizationCredentials = Depends(bearer_optional),
+                          db: Session = Depends(get_db)):
+    """User if a valid access token is present, else None (playback-token paths)."""
+    if not creds:
+        return None
+    try:
+        payload = decode_token(creds.credentials)
+    except Exception:
+        return None
+    if payload.get("type") == "refresh":
+        return None
+    return db.query(User).filter(User.id == payload.get("sub")).first()
 
 
 def require_roles(*roles):

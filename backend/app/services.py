@@ -19,6 +19,7 @@ from .models import (
     VideoGenerationJob, VideoScript, VideoStatusHistory,
     VideoSubtitle, equipment_safety_hash, experiment_safety_hash,
 )
+from .rendering import try_render_lesson
 
 GENERAL_LABEL = "General educational information, not from the lab database."
 CONFIRM_TECH = "Confirm important operational and safety information with your instructor or lab technician."
@@ -109,6 +110,7 @@ def video_out(v: Video) -> dict:
         "language": v.language, "version_type": v.version_type, "kind": v.kind,
         "status": v.status, "content_versions_used": v.content_versions_used or {},
         "duration_seconds": v.duration_seconds, "provider": v.provider,
+        "has_file": bool(v.file_ref),
         "times_served": v.times_served, "flag_reason": v.flag_reason or "",
         "subtitle_languages": [s.language for s in v.subtitles],
         "has_script": v.script_id is not None,
@@ -443,18 +445,30 @@ def run_generation_core(db, user_id, equipment_id, experiment_id, language, vers
                          language=language, version_type=version_type, scenes=scenes)
     db.add(script)
     db.flush()
+    # High-quality MP4 render when ffmpeg+Pillow+verified TTS are ready;
+    # otherwise the same record is delivered honestly as script/storyboard.
+    render = try_render_lesson(scenes, language,
+                               components=[{"name": c.name} for c in sorted(eq.components, key=lambda x: x.sort_order)])
+    rendered = bool(render.get("ok"))
     combined_hash = equipment_safety_hash(eq) + "|" + (experiment_safety_hash(exp) if exp else "")
     video = Video(equipment_id=equipment_id, experiment_id=experiment_id, language=language,
-                  version_type=version_type, kind="script_only", status="active",
+                  version_type=version_type,
+                  kind="video" if rendered else "script_only", status="active",
                   content_versions_used={"equipment": eq.current_version,
                                          "experiment": exp.current_version if exp else None},
                   safety_hash_used=combined_hash, script_id=script.id,
-                  duration_seconds=300, provider="internal-script-v1")
+                  duration_seconds=render.get("duration_seconds") if rendered else 300,
+                  file_ref=render.get("path") if rendered else None,
+                  provider=(render.get("provider") if rendered else
+                            f"internal-script-v1 (render unavailable: {str(render.get('reason', ''))[:120]})"))
     db.add(video)
     db.flush()
-    db.add(VideoSubtitle(video_id=video.id, language=language, vtt_content=_vtt_from_scenes(scenes, language)))
+    vtt_content = render.get("vtt") if rendered else _vtt_from_scenes(scenes, language)
+    db.add(VideoSubtitle(video_id=video.id, language=language, vtt_content=vtt_content))
     video.history.append(VideoStatusHistory(from_status="", to_status="active",
-                                            reason="created by Route-A script generation (renderer: script fallback in dev; see docs/03 5.5)"))
+                                            reason=(f"rendered MP4 via {render.get('provider')} (docs/11)"
+                                                    if rendered else
+                                                    f"Route-A script generation; MP4 render unavailable: {render.get('reason', '')} (see docs/11)")))
     if user_id:
         notify(db, [user_id], "Lesson ready",
                f"Your {language} lesson for {eq.code} is ready in the Video Library.",
@@ -462,7 +476,9 @@ def run_generation_core(db, user_id, equipment_id, experiment_id, language, vers
     log_agent(db, "VideoGenerationAgent", "script_created", details={"video_id": str(video.id)})
     db.commit()
     db.refresh(video)
-    return {"decision": "created", "video": video_out(video), "scenes": scenes}
+    return {"decision": "created", "video": video_out(video), "scenes": scenes,
+            "render": {"ok": rendered, "provider": render.get("provider"),
+                       "reason": None if rendered else render.get("reason")}}
 
 
 def create_script_video(db, user_id, equipment_id, experiment_id, language, version_type="standard") -> dict:

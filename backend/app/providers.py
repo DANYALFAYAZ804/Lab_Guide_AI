@@ -126,10 +126,15 @@ def ffmpeg_path():
 def render_status() -> dict:
     ff = ffmpeg_path()
     # A rendered lesson needs narration audio (TTS) - silent slideshows are not lessons.
-    return {"ffmpeg_available": bool(ff), "tts_usable": tts_status()["usable"],
-            "mp4_render_usable": bool(ff) and tts_status()["usable"],
-            "reason": ("ready" if ff and tts_status()["usable"] else
-                       "MP4 rendering requires ffmpeg AND a verified TTS voice; script/storyboard delivery is used until then")}
+    import importlib.util
+    pillow = importlib.util.find_spec("PIL") is not None
+    ready = bool(ff) and tts_status()["usable"] and pillow
+    missing = [n for n, ok in [("ffmpeg", bool(ff)), ("verified TTS voice", tts_status()["usable"]),
+                               ("Pillow", pillow)] if not ok]
+    return {"ffmpeg_available": bool(ff), "pillow_available": pillow,
+            "tts_usable": tts_status()["usable"], "mp4_render_usable": ready,
+            "reason": ("ready" if ready else
+                       f"MP4 rendering unavailable: missing {', '.join(missing)}; script/storyboard delivery is used until then")}
 
 
 def storage_status() -> dict:

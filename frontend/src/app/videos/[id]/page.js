@@ -10,6 +10,7 @@ export default function VideoDetail({ params }) {
   const { id } = use(params);
   const [d, setD] = useState(null); const [err, setErr] = useState("");
   const [flagged, setFlagged] = useState(false); const [saved, setSaved] = useState(false);
+  const [pb, setPb] = useState(null); const [pbErr, setPbErr] = useState("");
   useEffect(() => {
     (async () => {
       try {
@@ -20,6 +21,12 @@ export default function VideoDetail({ params }) {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+  useEffect(() => {
+    if (!d || d.kind !== "video") return;
+    api(`/api/videos/${d.id}/playback-url`)
+      .then(setPb)
+      .catch((e) => setPbErr(e.message));
+  }, [d]);
   if (err) return <div className="err">{err}</div>;
   if (!d) return <p className="muted">Loading lesson…</p>;
   const exp = d.explanation || {};
@@ -39,8 +46,33 @@ export default function VideoDetail({ params }) {
       {flagged && <div className="okbox">Thank you — this lesson is now flagged and removed from serving until staff review it.</div>}
       {d.kind === "script_only" && (
         <div className="disclose" style={{ marginTop: 14 }}>
-          This is a complete <strong>script + storyboard</strong> lesson record. Rendered video (MP4) is not enabled in this
-          environment, and the system does not pretend otherwise. In production, verified rendering fills this same record.
+          This is a complete <strong>script + storyboard</strong> lesson record. MP4 rendering was not available when this
+          lesson was generated (needs ffmpeg + a verified TTS voice — see Admin → Provider status), and the system does not
+          pretend otherwise. Use <strong>Listen to narration</strong> below, or regenerate once rendering is configured.
+        </div>)}
+      {d.kind === "video" && (
+        <div style={{ marginTop: 16 }}>
+          {pb ? (
+            <video controls playsInline preload="metadata"
+              style={{ width: "100%", maxWidth: 880, borderRadius: 12, background: "#000", display: "block" }}
+              src={pb.url}>
+              {(d.subtitles || []).map((s, i) => (
+                <track key={s.language} kind="subtitles" label={s.language} srcLang={s.language.split("-")[0]}
+                  src={`/api/videos/${d.id}/subtitles.vtt?token=${pb.token}`} default={i === 0} />
+              ))}
+              Your browser does not support HTML5 video. Download the MP4 below instead.
+            </video>
+          ) : pbErr ? (
+            <div className="err">Could not load the video player: {pbErr}</div>
+          ) : <p className="muted">Loading video player…</p>}
+          <p className="muted" style={{ marginTop: 6 }}>
+            Narrated lesson video{d.duration_seconds ? ` · ${Math.floor(d.duration_seconds / 60)}:${String(d.duration_seconds % 60).padStart(2, "0")}` : ""}
+            {d.provider ? ` · rendered by ${d.provider}` : ""}. Subtitles are timed to the narration audio.
+          </p>
+        </div>)}
+      {d.kind === "video" && (
+        <div className="row" style={{ marginTop: 8 }}>
+          <button className="btn secondary" onClick={() => downloadFile(`/api/videos/${d.id}/file`, `labguide-${d.equipment_code}-lesson.mp4`)}>⬇ Download MP4</button>
         </div>)}
       <div className="row" style={{ marginTop: 14 }}>
         <SpeakButton text={(d.scenes || []).map((s) => `${s.title}. ${s.narration}`).join(" ")} language={d.language} label="🔊 Listen to narration" />

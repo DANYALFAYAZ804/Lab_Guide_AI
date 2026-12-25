@@ -1,3 +1,6 @@
+# Rendered lesson media (local storage; S3/MinIO in production)
+backend/storage/
+
 # Python
 backend/.venv/
 __pycache__/
