@@ -92,6 +92,15 @@ def revoke_refresh_token(db, token: str) -> bool:
     return False
 
 
+def revoke_all_refresh_tokens(db, user_id) -> int:
+    """Revoke every outstanding refresh token for a user (password reset)."""
+    from .models import RefreshToken
+    n = db.query(RefreshToken).filter(RefreshToken.user_id == user_id,
+                                      RefreshToken.revoked == False).update({"revoked": True},
+                                                                              synchronize_session=False)  # noqa: E712
+    return n or 0
+
+
 def issue_token_pair(db, user: User):
     access = create_token(user)
     refresh, _ = create_refresh_token(db, user)

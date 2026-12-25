@@ -4,16 +4,18 @@ Assistant responses are produced by the deterministic service layer in services.
 (state machine + grounded templates). The response payload always states the provider,
 so nothing pretends to be LLM-generated when no external model is configured.
 """
+import hashlib
 import json
 import os
+import secrets
 import time
 import uuid
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -22,7 +24,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from .auth import (
     create_playback_token, create_token, current_user, current_user_optional,
     decode_refresh_token, hash_password, issue_token_pair, require_roles,
-    revoke_refresh_token, verify_password, verify_playback_token,
+    revoke_all_refresh_tokens, revoke_refresh_token, verify_password, verify_playback_token,
 )
 from .db import Base, engine, get_db
 from .jobs import enqueue_generation
@@ -30,7 +32,7 @@ from .models import (
     AuditRecord, ConversationMessage, ConversationSession, Department, Equipment,
     EquipmentAlias, EquipmentComponent, Experiment, ExperimentEquipment, ExperimentStep,
     FeedbackFlag, FixSuggestion, KnowledgeSource, Laboratory, LearningHistory,
-    Notification, PpeRequirement, Role, SafetyInfo, SavedResource, SystemSetting,
+    Notification, PasswordResetToken, PpeRequirement, Role, SafetyInfo, SavedResource, SystemSetting,
     User, UserRole, VerificationResult, Video, VideoGenerationJob, VideoStatusHistory,
     WebsiteAuditFinding, WebsiteAuditSession, equipment_safety_hash, experiment_safety_hash,
 )
@@ -39,7 +41,7 @@ from .qa import run_audit, verify_finding
 from .seed import seed
 from .services import (
     CONFIRM_TECH, GENERAL_LABEL, build_explanation, build_questions, contains_any,
-    create_generation_job, create_script_video, decide_video, detect_language,
+    create_generation_job, create_script_video, decide_video, detect_language, extract_pdf_text,
     equipment_for_experiment, equipment_out, experiment_out, index_all_published,
     index_document, index_equipment, index_experiment, invalidate_videos_for,
     linked_experiments, log_agent, notify, notify_admins, record_content_version,
@@ -54,7 +56,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Simple in-memory sliding-window limiter (single-process pilot control).
     Limits: login attempts, chat messages, generation requests per client IP."""
-    LIMITS = [(("/api/auth/login", "/api/auth/register"), 20, 60),
+    LIMITS = [(("/api/auth/login", "/api/auth/register", "/api/auth/forgot-password", "/api/auth/reset-password"), 20, 60),
               (("/api/conversations",), 120, 60),
               (("/api/videos/generate",), 30, 60)]
     def __init__(self, app):
@@ -236,6 +238,144 @@ def logout(body: RefreshIn, db: Session = Depends(get_db)):
     revoke_refresh_token(db, body.refresh_token)
     db.commit()
     return {"logged_out": True}
+
+
+class ForgotIn(BaseModel):
+    email: str
+
+
+class ResetIn(BaseModel):
+    token: str
+    new_password: str
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(body: ForgotIn, db: Session = Depends(get_db)):
+    """Issue a single-use reset link by mail. Always returns the same generic
+    message (no account enumeration); 503 only when mail itself is unconfigured."""
+    from . import mail as mailer
+    if not mailer.mail_configured():
+        raise HTTPException(503, "Password-reset mail is not configured on this server "
+                                 "(set SMTP_HOST, or MAIL_BACKEND=log for local development)")
+    user = db.query(User).filter(User.email == body.email.lower()).first()
+    if user and user.is_active:
+        raw_token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        for old in db.query(PasswordResetToken).filter(
+                PasswordResetToken.user_id == user.id, PasswordResetToken.used_at == None).all():  # noqa: E711
+            old.used_at = now  # supersede any outstanding links
+        db.add(PasswordResetToken(user_id=user.id,
+                                  token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+                                  expires_at=now + timedelta(minutes=30)))
+        db.add(AuditRecord(actor_id=user.id, action="password_reset_requested",
+                           entity_type="user", entity_id=str(user.id)))
+        db.commit()
+        frontend = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+        link = f"{frontend}/reset-password?token={raw_token}"
+        mailer.send_mail(user.email, "[LabGuide AI] Reset your password",
+                         f"Hello {user.full_name or 'there'},\n\n"
+                         f"Reset your LabGuide AI password using this link (valid 30 minutes, single use):\n{link}\n\n"
+                         "If you did not request this, ignore this email - your password is unchanged.")
+    return {"ok": True, "message": "If an account exists for this email, a reset link has been sent."}
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(body: ResetIn, db: Session = Depends(get_db)):
+    if len(body.new_password) < 8:
+        raise HTTPException(422, "New password must be at least 8 characters")
+    rec = db.query(PasswordResetToken).filter(
+        PasswordResetToken.token_hash == hashlib.sha256(body.token.encode()).hexdigest()).first()
+    now = datetime.now(timezone.utc)
+    def _aware(dt):
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    if not rec or rec.used_at is not None or _aware(rec.expires_at) < now:
+        raise HTTPException(401, "This reset link is invalid, expired, or already used")
+    user = db.query(User).filter(User.id == rec.user_id).first()
+    if not user:
+        raise HTTPException(401, "This reset link is invalid, expired, or already used")
+    user.password_hash = hash_password(body.new_password)
+    rec.used_at = now
+    revoke_all_refresh_tokens(db, user.id)
+    db.add(AuditRecord(actor_id=user.id, action="password_reset_completed",
+                       entity_type="user", entity_id=str(user.id)))
+    db.commit()
+    return {"ok": True, "message": "Password updated. Please log in with your new password."}
+
+
+# ---------------------------------------------------------------- SSO (OIDC)
+def _oidc_redirect_uri(request: Request) -> str:
+    env_uri = os.environ.get("OIDC_REDIRECT_URI")
+    if env_uri:
+        return env_uri
+    try:
+        return str(request.url_for("oidc_callback"))
+    except Exception:
+        return str(request.base_url) + "api/auth/oidc/callback"
+
+
+@app.get("/api/auth/oidc/status")
+def oidc_status_ep():
+    from . import oidc
+    return oidc.oidc_status()
+
+
+@app.get("/api/auth/oidc/login")
+def oidc_login(request: Request):
+    from urllib.parse import urlencode
+    from . import oidc
+    if not oidc.oidc_enabled():
+        raise HTTPException(503, "SSO is not configured on this server "
+                                 "(set OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET)")
+    try:
+        disc = oidc.fetch_discovery(os.environ["OIDC_ISSUER"])
+        state, nonce = oidc.create_state()
+        qs = urlencode({"client_id": os.environ["OIDC_CLIENT_ID"],
+                        "redirect_uri": _oidc_redirect_uri(request),
+                        "response_type": "code", "scope": "openid email profile",
+                        "state": state, "nonce": nonce})
+        return RedirectResponse(f"{disc['authorization_endpoint']}?{qs}", status_code=302)
+    except Exception as e:
+        raise HTTPException(502, f"SSO IdP unreachable: {type(e).__name__}")
+
+
+@app.get("/api/auth/oidc/callback")
+def oidc_callback(request: Request, code: str = "", state: str = "", error: str = "",
+                  db: Session = Depends(get_db)):
+    from urllib.parse import quote
+    from . import oidc
+    frontend = os.environ.get("FRONTEND_URL")
+
+    def fail(msg):
+        if frontend:
+            return RedirectResponse(f"{frontend}/login?oidc_error={quote(str(msg)[:160])}", status_code=302)
+        raise HTTPException(400, str(msg)[:300])
+
+    if error:
+        return fail(f"IdP error: {error}")
+    if not oidc.oidc_enabled():
+        return fail("SSO is not configured on this server")
+    try:
+        nonce = oidc.decode_state(state)["nonce"]
+        disc = oidc.fetch_discovery(os.environ["OIDC_ISSUER"])
+        tokens = oidc.exchange_code(disc["token_endpoint"], code, _oidc_redirect_uri(request))
+        id_token = tokens.get("id_token")
+        if not id_token:
+            return fail("IdP returned no id_token")
+        jwks = oidc.fetch_jwks(disc["jwks_uri"])
+        claims = oidc.verify_id_token(id_token, jwks, os.environ["OIDC_ISSUER"],
+                                      os.environ["OIDC_CLIENT_ID"], nonce)
+    except Exception as e:
+        db.rollback()
+        return fail(f"SSO handshake failed: {type(e).__name__}")
+    user, err = oidc.upsert_sso_user(db, claims)
+    if err:
+        return fail(err)
+    pair = issue_token_pair(db, user)
+    if frontend:
+        return RedirectResponse(
+            f"{frontend}/login#access_token={pair['access_token']}&refresh_token={pair['refresh_token']}",
+            status_code=302)
+    return pair
 
 
 @app.get("/api/me")
@@ -915,12 +1055,21 @@ async def knowledge_upload(file: UploadFile = File(...), title: str = "",
                            db: Session = Depends(get_db),
                            user: User = Depends(require_roles("content_admin", "platform_admin", "technician"))):
     name = (file.filename or "").lower()
-    if not name.endswith((".txt", ".md", ".json")):
-        raise HTTPException(415, "Only .txt, .md and .json documents are accepted in this build (PDF ingestion is a deferred Phase-7 item).")
+    if not name.endswith((".txt", ".md", ".json", ".pdf")):
+        raise HTTPException(415, "Only .txt, .md, .json and .pdf documents are accepted.")
     raw = await file.read()
     if len(raw) > 1_000_000:
         raise HTTPException(413, "Document exceeds the 1 MB pilot limit.")
-    text = raw.decode("utf-8", errors="replace")
+    if name.endswith(".pdf"):
+        try:
+            text = extract_pdf_text(raw)
+        except ValueError as e:
+            msg = str(e)
+            if "not installed" in msg:
+                raise HTTPException(503, msg)
+            raise HTTPException(422, f"PDF ingestion failed: {msg}")
+    else:
+        text = raw.decode("utf-8", errors="replace")
     src = KnowledgeSource(title=title or file.filename, filename=file.filename,
                           content_type=file.content_type or "", language=detect_language(text[:2000]),
                           uploaded_by=user.id)
