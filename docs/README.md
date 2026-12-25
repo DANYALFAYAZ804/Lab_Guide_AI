@@ -19,6 +19,7 @@
 | 09 | [09-Appendices-Stories-Checklists.md](09-Appendices-Stories-Checklists.md) | Documentation-package map, user stories/use cases, acceptance criteria, production-readiness & implementation checklists, next steps (Parts 27–29) |
 | 10 | [10-BUILD-STATUS.md](10-BUILD-STATUS.md) | As-built status: what is implemented, verified evidence, and what remains external-gated |
 | 11 | [11-VIDEO-RENDERING.md](11-VIDEO-RENDERING.md) | High-quality MP4 lesson pipeline: slides → verified TTS → FFmpeg encode → duration QA → timed subtitles → signed playback |
+| 12 | [12-VOICE-PILOT.md](12-VOICE-PILOT.md) | Voice pilot kit: audition Edge TTS voices (EN/Urdu/Roman Urdu) with preflight checks, audio analysis, and a human listening checklist before enabling production narration |
 
 ## Mapping to the 24 requested deliverables (§19 of the master prompt)
 

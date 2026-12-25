@@ -2,8 +2,8 @@
 
 > Updated 23 Dec 2026 on branch `arena/ddd3b0d3-lab-guide-ai` (from `main` @ PR #3 merge),
 > plus the Route-A MP4 renderer (docs/11) on the same branch.
-> **Verified:** backend pytest **38 passed** (TC-01…TC-11 + Phase 5–8 suites + 5 renderer
-> tests); frontend `next build` passes (**19 routes** incl. `/qa`, `/knowledge`,
+> **Verified:** backend pytest **45 passed** (TC-01…TC-11 + Phase 5–8 suites + 5 renderer
+> tests + 7 voice-pilot tests); frontend `next build` passes (**19 routes** incl. `/qa`, `/knowledge`,
 > `/notifications`, MP4 player on `/videos/[id]`).
 > Docker/PostgreSQL/Redis deployments remain unverified in this sandbox (no Docker there) —
 > compose + migrations are provided and labelled as such.
@@ -18,6 +18,7 @@
 | Background jobs: persisted job rows, local thread runner, optional Celery path (`USE_CELERY=1`) | `backend/app/jobs.py`, `/api/jobs/generate`, `/api/jobs/{id}` | Generation core re-checks the library (duplicate-safe) in the worker too. Celery/Redis need `requirements-optional.txt` + a broker — unverified here. |
 | Script/storyboard downloads + subtitle (VTT) downloads | `/api/videos/{id}/script.json`, `.../subtitles.vtt`, video page buttons | Lessons remain `script_only` until ffmpeg+verified TTS render MP4s (render gate in `providers.py`). |
 | **High-quality MP4 lesson renderer** (docs/11): Pillow 1280×720 slides → per-scene verified TTS → FFmpeg H.264 CRF18/AAC128 segments, loudnorm −16 LUFS, fades → concat + duration QA → VTT timed from actual audio; signed-token `<video>` playback + MP4 download | `backend/app/rendering.py`, `try_render_lesson` wired into `run_generation_core`, `/api/videos/{id}/playback-url|file`, video page player | Pipeline verified end-to-end in tests with a test-only tone TTS (5 tests). Real neural voices need `requirements-optional` + `ENABLE_EDGE_TTS=1` pilot (incl. Urdu listen-check). Without ffmpeg/Pillow/TTS the same generation honestly delivers script/storyboard with the reason recorded. |
+| **Voice pilot kit** (docs/12): preflight (edge-tts/ffmpeg/TLS network probe), 15 audition clips (EN Christopher/Aria, UR Asad/Uzma, Roman-Urdu labelled English voice × safety/measure/instruct lines), ffmpeg loudness/peak analysis, report.md/json with human listening checklist; configurable voices via `TTS_VOICE_*` env | `backend/app/voice_pilot.py` (`python -m app.voice_pilot`), `providers.tts_voice_for/_edge_synthesize` | 7 tests (network/synthesis mocked; analysis on real ffmpeg clips). Run in this sandbox 23 Dec 2026: speech-service TLS is proxy-blocked here → exit 2, honestly reported. Human listening on an unrestricted network is the remaining step before `ENABLE_EDGE_TTS=1`. |
 | Lesson versions Standard/Short/Long | `build_script_scenes(version_type)` | Long adds Deep Dive/Troubleshooting; Short keeps Safety+Summary. |
 | Hybrid knowledge search with citations + document upload (.txt/.md/.json, ≤1 MB) + reindex on publish | `services.search_knowledge/index_*`, `/api/knowledge/search`, `/api/admin/knowledge/upload`, `/knowledge` page | Dev fusion = TF-IDF keyword + char-ngram (labelled in every result). Postgres deployment uses pgvector per `backend/migrations/001_pgvector.sql` (unverified here). PDF ingestion deferred. |
 | Practice questions (PPE/purpose/principle/objective/expected/why-step) from DB fields only | `services.build_questions`, `/api/{equipment,experiments}/{code}/questions`, `Quiz` component on detail + video pages | Deterministic templates; answers cite record + version. |
