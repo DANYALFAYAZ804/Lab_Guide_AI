@@ -13,15 +13,16 @@ from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .auth import (
-    create_token, current_user, decode_refresh_token, hash_password,
-    issue_token_pair, require_roles, revoke_refresh_token, verify_password,
+    create_playback_token, create_token, current_user, current_user_optional,
+    decode_refresh_token, hash_password, issue_token_pair, require_roles,
+    revoke_refresh_token, verify_password, verify_playback_token,
 )
 from .db import Base, engine, get_db
 from .jobs import enqueue_generation
@@ -402,10 +403,15 @@ def handle_message(db, user, session: ConversationSession, body: MessageIn):
         if gen["decision"] == "serve":
             return assistant_reply("An approved lesson already exists, so it was served without generating a duplicate.",
                                    {"type": "video_decision", **gen}, lang), {"stage": "video_served", "language": lang}
-        msg = ("No existing lesson matches, so a complete lesson script + storyboard was prepared "
-               "(all 8 segments, safety first, with subtitles text). Video rendering is not enabled "
-               "in this environment, so this is delivered honestly as a script/storyboard record — "
-               "nothing was claimed as a rendered video.")
+        if gen.get("render", {}).get("ok"):
+            msg = ("No existing lesson matches, so a complete narrated lesson video was rendered "
+                   "(safety-first slides, neural narration, timed subtitles) and saved to the "
+                   "Video Library. Open it below — reuse means it won't be generated again.")
+        else:
+            msg = ("No existing lesson matches, so a complete lesson script + storyboard was prepared "
+                   "(all 8 segments, safety first, with subtitles text). MP4 rendering is unavailable "
+                   f"right now ({gen.get('render', {}).get('reason') or 'not configured'}), so this is "
+                   "delivered honestly as a script/storyboard record — nothing was claimed as a rendered video.")
         return assistant_reply(msg, {"type": "video_decision", **gen,
                                       "equipment_code": eq.code, "experiment_code": exp.code if exp else None},
                                lang), \
@@ -598,6 +604,35 @@ def access_video(vid: str, db: Session = Depends(get_db), user: User = Depends(c
     record_history(db, user.id, "video", v.id)
     db.commit()
     return video_out(v)
+
+
+@app.get("/api/videos/{vid}/playback-url")
+def playback_url(vid: str, db: Session = Depends(get_db), _: User = Depends(current_user)):
+    """Short-lived signed URL for the <video> element (10 min, this lesson only)."""
+    v = db.query(Video).filter(Video.id == vid).first()
+    if not v or v.kind != "video" or not v.file_ref:
+        raise HTTPException(404, "No rendered video file for this lesson (script/storyboard deliverable instead)")
+    token = create_playback_token(v.id)
+    return {"url": f"/api/videos/{v.id}/file?token={token}", "token": token, "expires_minutes": 10}
+
+
+@app.get("/api/videos/{vid}/file")
+def video_file(vid: str, token: str = "", db: Session = Depends(get_db),
+               user: User = Depends(current_user_optional)):
+    from pathlib import Path
+    from .providers import STORAGE_DIR
+    if user is None and not verify_playback_token(token, vid):
+        raise HTTPException(401, "A login session or valid playback token is required")
+    v = db.query(Video).filter(Video.id == vid).first()
+    if not v or v.kind != "video" or not v.file_ref or v.status != "active":
+        raise HTTPException(404, "Rendered video not available for this lesson")
+    root = Path(STORAGE_DIR).resolve()
+    target = (root / v.file_ref).resolve()
+    if root not in target.parents and target != root:
+        raise HTTPException(400, "Invalid file reference")
+    if not target.exists():
+        raise HTTPException(404, "Rendered file is missing from storage")
+    return FileResponse(target, media_type="video/mp4", filename=target.name)
 
 
 @app.post("/api/feedback")
@@ -911,7 +946,10 @@ def download_script(vid: str, db: Session = Depends(get_db), _: User = Depends(c
 
 
 @app.get("/api/videos/{vid}/subtitles.vtt")
-def download_vtt(vid: str, lang: str = "", db: Session = Depends(get_db), _: User = Depends(current_user)):
+def download_vtt(vid: str, lang: str = "", token: str = "", db: Session = Depends(get_db),
+                 user: User = Depends(current_user_optional)):
+    if user is None and not verify_playback_token(token, vid):
+        raise HTTPException(401, "A login session or valid playback token is required")
     v = db.query(Video).filter(Video.id == vid).first()
     if not v:
         raise HTTPException(404, "Video not found")
