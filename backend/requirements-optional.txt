@@ -8,5 +8,7 @@ edge-tts
 imageio-ffmpeg
 # Pillow for rendering lesson slides to images:
 Pillow
-# PostgreSQL driver for the production DATABASE_URL:
-psycopg2-binary
+# PostgreSQL driver (psycopg v3) for the production DATABASE_URL.
+# NOTE: SQLAlchemy 2.1 maps postgresql:// to the psycopg3 dialect by default;
+# psycopg2-binary alone breaks app import under that URL (verified by test).
+psycopg[binary]

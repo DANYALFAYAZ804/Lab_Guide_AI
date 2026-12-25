@@ -74,9 +74,12 @@ def test_knowledge_upload_and_search(client, admin_token, token):
 
 
 def test_knowledge_upload_rejects_pdf(client, admin_token):
+    # PDFs are accepted now (completion work); a FAKE pdf with no parseable
+    # text layer is rejected 422. Valid-PDF ingestion is covered in
+    # tests/test_completion.py.
     files = {"file": ("manual.pdf", b"%PDF-fake", "application/pdf")}
     r = client.post("/api/admin/knowledge/upload", headers=auth(admin_token), files=files)
-    assert r.status_code == 415
+    assert r.status_code == 422
 
 
 # ---------------------------------------------------------------- jobs + downloads + notifications

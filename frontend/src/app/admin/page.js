@@ -240,7 +240,7 @@ export default function AdminPage() {
 
       <h2 className="sec">Knowledge documents</h2>
       <form className="card" onSubmit={uploadDoc}>
-        <p className="muted">Upload an approved <code>.txt / .md / .json</code> document (max 1 MB). It is chunked and becomes searchable in Knowledge + the assistant. PDF ingestion is deferred.</p>
+        <p className="muted">Upload an approved <code>.txt / .md / .json / .pdf</code> document (max 1 MB). It is chunked and becomes searchable in Knowledge + the assistant. Scanned-image PDFs without a text layer are rejected (OCR not supported).</p>
         <label>Title (optional)</label>
         <input value={uploadTitle} onChange={(e) => setUploadTitle(e.target.value)} placeholder="SOP title" />
         <label>File</label>

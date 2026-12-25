@@ -389,6 +389,17 @@ class RefreshToken(Base):
     created_at = Column(DateTime(timezone=True), default=now)
 
 
+class PasswordResetToken(Base):
+    """Single-use, hashed password-reset tokens (30-min expiry, docs/12 follow-up)."""
+    __tablename__ = "password_reset_tokens"
+    id = guid_col(primary_key=True)
+    user_id = guid_col(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    token_hash = Column(String(64), nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
 class Notification(Base):
     __tablename__ = "notifications"
     id = guid_col(primary_key=True)

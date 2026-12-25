@@ -12,16 +12,18 @@ blocked in backend logic and by a database unique index).
 
 - **Phase 1 — Product blueprint:** complete in [`docs/`](docs/README.md) (PRD, architecture,
   database/API design, multi-agent AI, video/safety governance, UI/UX, website-QA, roadmap, costs).
-- **Phases 2–8 — built at code level** on this branch: FastAPI backend + Next.js frontend (19 routes),
-  auth/RBAC with rotating refresh tokens, catalogue + draft→review→publish content workflow, grounded
-  assistant with SSE streaming, EN/Urdu/Roman-Urdu handling and browser voice, hybrid knowledge search
-  with staff document uploads, Video Library with duplicate prevention + background jobs + script/subtitle
-  downloads, practice questions, notifications, admin users/settings/reports, provider gateway
+- **Phases 2–8 — built at code level** on this branch: FastAPI backend + Next.js frontend (21 routes),
+  auth/RBAC with rotating refresh tokens, password reset, optional university OIDC SSO, catalogue +
+  draft→review→publish content workflow, grounded assistant with SSE streaming, EN/Urdu/Roman-Urdu
+  handling and browser voice, hybrid knowledge search with staff document uploads (**including PDF**),
+  Video Library with duplicate prevention + background jobs + script/subtitle downloads, practice
+  questions, notifications (+ optional email mirror), admin users/settings/reports, provider gateway
   (LLM/TTS/render — used only when configured **and** pilot-verified), and the Phase-6 website-QA system
-  (live audit runner, 0–100 scoring, findings → fix → verify). Honest implemented-vs-external-gated map:
-  [`docs/10-BUILD-STATUS.md`](docs/10-BUILD-STATUS.md).
-  - Backend tests: **45 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites + 5 renderer tests +
-    7 voice-pilot tests).
+  (live audit runner, 0–100 scoring, findings → fix → verify). Honest implemented-vs-external list:
+  [`docs/10-BUILD-STATUS.md`](docs/10-BUILD-STATUS.md) — everything is code-complete; what remains is
+  running it on real infra (voice-pilot listening, Docker host, IdP/SMTP values).
+  - Backend tests: **59 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites + renderer, voice-pilot,
+    and completion suites: PDF ingestion, mail/reset, Celery-eager, deployment shape, OIDC SSO).
   - **Voice pilot kit** ([`docs/12-VOICE-PILOT.md`](docs/12-VOICE-PILOT.md)): `python -m app.voice_pilot`
     auditions the Edge voices (English/Urdu/Roman-Urdu-labelled) with network preflight, loudness
     analysis, and a human listening checklist — run it on your network before `ENABLE_EDGE_TTS=1`.
@@ -55,7 +57,7 @@ Tests: `cd backend && .venv/bin/python -m pytest tests -q`
 `docker-compose.yml` (pgvector PostgreSQL 16 + Redis + MinIO + API + web) is provided for the production
 deployment in `docs/08` Part 24 / `docs/05`, with `backend/migrations/001_pgvector.sql` for hybrid
 retrieval on Postgres. It was **not** exercised in the agent sandbox (no Docker there) — verify on a
-Docker host before relying on it. Still external-gated (needs accounts/budget/IdP, see docs/10):
-live LLM/TTS/avatar providers (adapters + verification gates are built; the MP4 renderer is built and
-tested, neural voices need the `ENABLE_EDGE_TTS=1` pilot), Celery/Redis workers, university SSO, and
-Playwright-grade browser evidence for QA 6b.
+Docker host before relying on it (compose/Dockerfiles statically validated; live run pending there).
+All features are code-complete — what remains needs your infra/accounts/network (see docs/10):
+running the voice pilot + `ENABLE_EDGE_TTS=1`, the Docker-host smoke test, IdP (`OIDC_*`) and SMTP
+values, and Playwright browser binaries for QA 6b. Copy `.env.example` to get started.

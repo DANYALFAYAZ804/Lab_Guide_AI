@@ -7,6 +7,7 @@ and the verification gate (docs/03 5.5) exist, the provider is 'rule-based-local
 responses say so honestly instead of faking AI output.
 """
 import math
+import os
 import re
 import uuid
 from collections import Counter
@@ -552,14 +553,31 @@ def record_content_version(db, entity_type, entity, actor_id, snapshot):
 
 # ---------------------------------------------------------------- notifications
 def notify(db, user_ids, title, body="", link="", kind="info"):
-    """Create in-app notifications. Accepts user UUIDs or User objects; skips falsy ids."""
+    """Create in-app notifications (+ email mirror when mail is configured).
+    Accepts user UUIDs or User objects; skips falsy ids. Email failures never
+    break the originating operation."""
     rows = []
+    recipients = []
     for uid in user_ids or []:
         if uid is None:
             continue
         uid = getattr(uid, "id", uid)
         rows.append(Notification(user_id=uid, title=title, body=body, link=link, kind=kind))
         db.add(rows[-1])
+        recipients.append(uid)
+    try:
+        from . import mail as mailer
+        if recipients and mailer.mail_configured():
+            frontend = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+            for uid in recipients:
+                u = uid if isinstance(uid, User) else db.query(User).filter(User.id == uid).first()
+                if u and u.email and u.is_active:
+                    text = body or title
+                    if link:
+                        text += f"\n\nOpen: {frontend}{link}"
+                    mailer.send_mail(u.email, f"[LabGuide AI] {title}", text)
+    except Exception:
+        pass  # in-app notification is already recorded; email is best-effort
     return rows
 
 
@@ -628,6 +646,26 @@ def build_questions(eq: Equipment, exp: Experiment | None = None) -> list:
 
 # ---------------------------------------------------------------- knowledge indexing + hybrid search
 _TOKEN_RE = re.compile(r"[a-z0-9\u0600-\u06FF]+")
+
+
+def extract_pdf_text(raw: bytes) -> str:
+    """Extract text from an uploaded PDF (pypdf, requirements.txt).
+    Raises ValueError with an honest reason on failure/empty extraction
+    (e.g. scanned-image PDFs need OCR, which is not silently faked)."""
+    try:
+        from pypdf import PdfReader
+    except Exception:
+        raise ValueError("PDF support not installed (pip install pypdf)")
+    import io
+    try:
+        reader = PdfReader(io.BytesIO(raw))
+        pages = [(p.extract_text() or "") for p in reader.pages]
+    except Exception as e:
+        raise ValueError(f"could not parse PDF: {type(e).__name__}")
+    text = "\n".join(pages).strip()
+    if not text:
+        raise ValueError("no extractable text in PDF (scanned-image PDFs need OCR, not supported here)")
+    return text
 
 
 def _tokens(text: str):
