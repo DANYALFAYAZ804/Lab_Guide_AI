@@ -1,6 +1,6 @@
 # 13 — LLM Keys + Any-Topic Video Generation
 
-Status: **implemented and test-verified** (10 tests: `tests/test_llm_topics.py`).
+Status: **implemented and test-verified** (19 tests: `tests/test_llm_topics.py`).
 Live-verified in the sandbox for DB-delegation and honest failure paths; a
 real LLM endpoint call requires your network + key (steps below).
 
@@ -69,12 +69,24 @@ lessons remain the only "official" records.
   reached the provider and the key was accepted — 404 means the **model id
   does not exist**. Providers retire model IDs often (`gemini-2.0-flash`
   *and* `gemini-2.5-flash` both 404ed in Dec 2026). Robust fix:
-  **`LLM_MODEL=auto`** — the app discovers a current chat model from the
-  provider's `/models` list (preferring known Flash ids, filtering out
-  embedding/image/TTS models). Even with a pinned model set, a 404 triggers
-  one auto-discovery retry, and persistent failures list the available ids.
-  The Admin test button reports the model actually used. `_llm_chat` also
-  turns 401/403 into plain-language key hints.
+  **`LLM_MODEL=auto`** — the app discovers current chat models from the
+  provider's `/models` list (preferring known/stable Flash ids over
+  capacity-limited preview ids, filtering out embedding/image/TTS models).
+  Even with a pinned model set, a 404 triggers auto-discovery and falls
+  through the candidate chain; persistent failures list the tried/available
+  ids. The Admin test button reports the model actually used. `_llm_chat`
+  also turns 401/403 into plain-language key hints.
+- **HTTP 503 from the provider** (observed live next, once auto-discovery
+  worked): the model exists and the key is fine, but the model is
+  **temporarily overloaded** — Gemini preview models are capacity-limited
+  and return 503 under load. Fix built into `_llm_chat`: one short
+  same-model retry, then fall through to the next candidate model (up to
+  6–7), preferring stable Flash-Lite ids over previews. A good error (now
+  impossible to hide) reads `…503: provider temporarily unavailable /
+  model overloaded… Tried models: …`. If *every* model 503s, wait a minute
+  and retry — that is provider capacity, not your configuration. 429
+  (quota) follows the same fallback chain; 401/403 never do (a bad key
+  fails on every model, so it is surfaced immediately).
 - **401/403**: key rejected — re-copy `LLM_API_KEY` (no spaces/quotes).
 - **"LLM provider unavailable … TLS/ConnectError"**: network/proxy cannot
   reach the provider host from the server machine.

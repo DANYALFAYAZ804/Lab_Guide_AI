@@ -8,8 +8,11 @@ and are never returned by status endpoints.
 """
 import os
 import shutil
+import time
 
 import httpx
+
+_sleep = time.sleep  # patch point for tests (503 retry backoff)
 
 STORAGE_DIR = os.environ.get("STORAGE_DIR", "storage")
 
@@ -63,6 +66,38 @@ def _list_models() -> list:
         return []
 
 
+def _ranked_models(ids) -> list:
+    """Order discovered model ids best-first: known-good preference list,
+    then stable Flash/Lite ids, then preview Flash ids, then anything else.
+    Non-chat models (embedding/image/tts/...) are filtered out. Preview ids
+    rank low because they are capacity-limited - observed live returning
+    HTTP 503 'model overloaded' while stable ids served fine."""
+    usable, seen = [], set()
+    for i in ids or []:
+        if not i or i in seen or any(b in i.lower() for b in _MODEL_BAD_SUBSTRINGS):
+            continue
+        seen.add(i)
+        usable.append(i)
+
+    def tier(m: str) -> int:
+        low = m.lower()
+        if m in _MODEL_PREFERENCE:
+            return 0
+        preview = "preview" in low or "-exp" in low
+        if "flash" in low and "lite" in low and not preview:
+            return 1
+        if "flash" in low and not preview:
+            return 2
+        if "flash" in low and "lite" in low:
+            return 3
+        if "flash" in low:
+            return 4
+        return 5
+
+    pref_index = {m: n for n, m in enumerate(_MODEL_PREFERENCE)}
+    return sorted(usable, key=lambda m: (tier(m), pref_index.get(m, 99)))
+
+
 def _resolve_model(configured: str, exclude=()) -> str | None:
     """Effective model id. 'auto' (or empty) discovers one from the provider's
     /models list - necessary because public model ids get retired regularly
@@ -70,15 +105,18 @@ def _resolve_model(configured: str, exclude=()) -> str | None:
     'model not found' on the Gemini OpenAI-compatible endpoint)."""
     if configured and configured != "auto":
         return configured
-    ids = [i for i in _list_models() if i not in exclude
-           and not any(b in i.lower() for b in _MODEL_BAD_SUBSTRINGS)]
-    if not ids:
-        return None
-    for pref in _MODEL_PREFERENCE:
-        if pref in ids:
-            return pref
-    flash = [i for i in ids if "flash" in i.lower()]
-    return (flash or ids)[0]
+    ranked = [m for m in _ranked_models(_list_models()) if m not in exclude]
+    return ranked[0] if ranked else None
+
+
+# HTTP codes where trying another model (or a short same-model retry) can
+# plausibly succeed: retired model (404), quota (429), plus transient
+# provider errors / overloaded models (observed live: Gemini preview
+# models return 503 while overloaded). 401/403/400 are NOT here - those
+# fail identically on every model, so we surface them immediately.
+_RETRYABLE_CODES = {429, 500, 502, 503, 504}
+_FALLBACK_CODES = _RETRYABLE_CODES | {404}
+_MAX_MODELS = 6
 
 
 def _chat_once(c: dict, model: str, system: str, user: str, timeout: float, temperature: float) -> dict:
@@ -98,42 +136,95 @@ def _chat_once(c: dict, model: str, system: str, user: str, timeout: float, temp
         code = e.response.status_code if e.response is not None else "?"
         hint = {404: "model not found at this endpoint - check LLM_MODEL is a current, exact model id offered at LLM_BASE_URL (providers retire model ids), or set LLM_MODEL=auto to auto-discover",
                 401: "API key rejected - check LLM_API_KEY",
-                403: "API key forbidden - check LLM_API_KEY and provider permissions"}.get(code, "")
+                403: "API key forbidden - check LLM_API_KEY and provider permissions",
+                429: "rate/quota limit exceeded - the app retries other models automatically; if all fail, wait a minute or check the provider quota for this key",
+                500: "provider internal error - the app retries other models automatically; retry shortly if all fail",
+                502: "provider gateway error - the app retries other models automatically; retry shortly if all fail",
+                503: "provider temporarily unavailable / model overloaded - the app retries and tries other models automatically; retry in a minute if all fail",
+                504: "provider gateway timeout - the app retries other models automatically; retry shortly if all fail"}.get(code, "")
         return {"ok": False, "http_code": code, "model": model,
-                "reason": f"LLM provider HTTP {code}: {hint or e}"[:260]}
+                "reason": f"LLM provider HTTP {code}: {hint or e}"[:280]}
+    except httpx.TimeoutException as e:
+        # Treat a hung model like a 504 so the caller can fall to another model.
+        return {"ok": False, "http_code": 504, "model": model,
+                "reason": f"LLM provider HTTP 504: request timed out - the app retries other models automatically ({type(e).__name__})"[:280]}
     except Exception as e:  # provider down/rate-limited -> caller falls back honestly
         return {"ok": False, "http_code": None, "model": model,
                 "reason": f"LLM provider unavailable: {type(e).__name__}: {e}"[:200]}
 
 
 def _llm_chat(system: str, user: str, timeout: float = 60, temperature: float = 0.2) -> dict:
-    """Chat-completions call with model self-healing: LLM_MODEL=auto discovers
-    a current chat model from the provider's /models list; a configured model
-    that 404s (retired id) triggers one discovery retry with a valid model.
-    The single transport for Tier-3 answers, topic drafting, the admin test."""
+    """Chat-completions call with model self-healing across a candidate chain:
+
+    - ``LLM_MODEL=auto``: candidates are discovered from the provider's
+      /models list, best-first (stable ids before capacity-limited previews).
+    - A pinned model is tried first; on 404 (retired id) or a transient
+      429/5xx (e.g. an overloaded model returning live-observed HTTP 503),
+      the chain discovers the provider's models and falls through them,
+      with one short same-model retry for transient codes.
+    - 401/403/400 fail immediately - another model cannot fix a bad key.
+
+    The single transport for Tier-3 answers, topic drafting, the admin test.
+    Success via a fallback model carries a ``note`` naming the resolved id
+    (the Admin test button shows the model actually used)."""
     st = llm_status()
     if not st["usable"]:
         return {"ok": False, "reason": st["reason"]}
     c = llm_config()
-    effective = _resolve_model(c["model"])
-    if not effective:
-        return {"ok": False, "reason": "LLM_MODEL=auto but the provider's /models list returned no usable chat model - set LLM_MODEL to an exact id from your provider dashboard"}
-    res = _chat_once(c, effective, system, user, timeout, temperature)
-    if res.get("ok"):
-        return res
-    if res.get("http_code") == 404 and c["model"] != "auto":
-        alt = _resolve_model("auto", exclude={effective})
-        if alt:
-            retry = _chat_once(c, alt, system, user, timeout, temperature)
-            if retry.get("ok"):
-                retry["note"] = (f"configured model '{effective}' returned 404 (retired?); "
-                                 f"auto-resolved to '{alt}' - pin LLM_MODEL={alt} in .env to make it explicit")
-                return retry
-            res = retry
-        ids = [i for i in _list_models() if i != effective][:6]
-        if ids:
-            res = dict(res, reason=(res["reason"] + f" Available models at provider: {', '.join(ids)}")[:300])
-    return res
+    configured = c["model"]
+    discovered = False
+    if configured and configured != "auto":
+        candidates = [configured]
+    else:
+        candidates = _ranked_models(_list_models())[:_MAX_MODELS]
+        discovered = True
+        if not candidates:
+            return {"ok": False, "reason": "LLM_MODEL=auto but the provider's /models list returned no usable chat model - set LLM_MODEL to an exact id from your provider dashboard"}
+    tried = []  # [(model, http_code)] in failure order
+    res = None
+    idx = 0
+    while idx < len(candidates):
+        model = candidates[idx]
+        for attempt in range(2):
+            res = _chat_once(c, model, system, user, timeout, temperature)
+            if res.get("ok"):
+                break
+            if res.get("http_code") in _RETRYABLE_CODES and attempt == 0:
+                _sleep(0.5)  # transient blip: one short same-model retry
+                continue
+            break
+        if res.get("ok"):
+            if idx > 0:
+                first_code = tried[0][1] if tried else "?"
+                res = dict(res)
+                res["note"] = (f"configured model '{candidates[0]}' unavailable (HTTP {first_code}); "
+                               f"auto-resolved to '{model}' - pin LLM_MODEL={model} in .env to make it explicit")
+            return res
+        code = res.get("http_code")
+        tried.append((model, code))
+        if code not in _FALLBACK_CODES:
+            return res  # bad key / bad request: other models fail the same way
+        if not discovered:
+            discovered = True
+            for m in _ranked_models(_list_models()):
+                if m not in candidates:
+                    candidates.append(m)
+            candidates = candidates[:_MAX_MODELS + 1]
+            if len(candidates) == 1:
+                break  # pinned model failed and provider lists no alternatives
+        idx += 1
+    # Every candidate failed with a fallback-eligible code: say what was tried.
+    if res is not None and len(tried) > 1:
+        summary = ", ".join(f"{m} HTTP {code}" for m, code in tried)
+        res = dict(res, reason=(res["reason"] + f" Tried models: {summary}")[:340])
+    if res is not None and res.get("http_code") == 404:
+        tried_set = {t[0] for t in tried}
+        avail = [m for m in candidates if m not in tried_set]
+        if not avail and len(candidates) > 1:
+            avail = candidates  # every discovered id was tried; list them all
+        if avail:
+            res = dict(res, reason=(res["reason"] + f" Available models at provider: {', '.join(avail[:6])}")[:360])
+    return res if res is not None else {"ok": False, "reason": "LLM provider unavailable: no model attempted"}
 
 
 def llm_general_answer(question: str, language: str) -> dict:
