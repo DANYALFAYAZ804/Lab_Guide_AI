@@ -149,3 +149,10 @@ renderer gate as above.
   UUID defaults (`models.guid_col`) — equipment-only lessons now store a
   true NULL `experiment_id` (previously a garbage UUID that would violate
   the FK on Postgres).
+- Generation endpoints never bare-500 (live-observed twice on Windows):
+  renderer failures degrade to script-only with `render_reason` (docs/11),
+  and any remaining unexpected error in `/api/videos/topic` or
+  `/api/videos/generate` is logged with a traceback and returned as an
+  honest 503 naming the failure. If you still see failures after pulling,
+  fully restart the backend process (an old process keeps serving old
+  code) and share the exact message/server-console traceback.

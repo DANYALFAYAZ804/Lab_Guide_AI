@@ -602,3 +602,76 @@ def test_renderer_exception_degrades_to_script_only_creation(monkeypatch):
         if stub_id:
             _cleanup_videos(db, stub_id, delete_equipment=True)
         db.close()
+
+
+def _cleanup_stub_by_topic(db, topic):
+    stub = next((e for e in db.query(Equipment).filter(Equipment.code.like("GEN-%")).all()
+                 if (e.name_en or "").lower() == topic.lower()), None)
+    if stub:
+        _cleanup_videos(db, stub.id, delete_equipment=True)
+
+
+def test_topic_long_version_draft_created_via_http(client, token, monkeypatch):
+    """Live-observed bare HTTP 500 on a 'Long' version any-topic request
+    (two-stroke petrol engine). The full HTTP draft flow with a 9-scene
+    long-version script must create the labelled draft, not 500."""
+    topic = "Two-stroke zorpcaster engine operational study (long repro)"
+    scenes = _fake_scenes()
+    deep = dict(scenes[6])
+    deep["title"] = "Deep Dive and Troubleshooting"
+    scenes.insert(6, deep)  # 9 scenes, as a 'long' LLM draft returns
+    monkeypatch.setattr(providers, "llm_draft_scenes",
+                        lambda t, language, version_type="standard":
+                        {"ok": True, "scenes": scenes, "model": "fake-llm-1"})
+    monkeypatch.setattr(services, "try_render_lesson", _no_render)
+    db = SessionLocal()
+    try:
+        r = client.post("/api/videos/topic", headers={"Authorization": f"Bearer {token}"},
+                        json={"topic": topic, "language": "en", "version_type": "long"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["decision"] == "created" and body["source"] == "llm_draft"
+        assert body["video"]["kind"] == "script_only"
+        assert body["video"]["version_type"] == "long"
+    finally:
+        _cleanup_stub_by_topic(db, topic)
+        db.close()
+
+
+def test_topic_long_version_renderer_explode_still_creates(client, token, monkeypatch):
+    """Same live failure shape: even if rendering explodes on this topic,
+    the HTTP request creates the honest script-only draft (HTTP 200)."""
+    topic = "Exploding-render zorpcaster engine study (long repro)"
+    monkeypatch.setattr(providers, "llm_draft_scenes", _fake_llm_ok)
+
+    def exploding_render(scenes, language, components=None):
+        raise RuntimeError("engine-topic renderer kaboom")
+    monkeypatch.setattr(services, "try_render_lesson", exploding_render)
+    db = SessionLocal()
+    try:
+        r = client.post("/api/videos/topic", headers={"Authorization": f"Bearer {token}"},
+                        json={"topic": topic, "language": "en", "version_type": "long"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["decision"] == "created"
+        assert body["video"]["kind"] == "script_only"
+        assert "engine-topic renderer kaboom" in (body["video"].get("render_reason") or "")
+    finally:
+        _cleanup_stub_by_topic(db, topic)
+        db.close()
+
+
+def test_topic_endpoint_unexpected_error_is_not_bare_500(client, token, monkeypatch):
+    """Any unexpected failure inside topic generation must surface as an
+    honest, diagnosable 503 (with traceback in the server log) — never a
+    bare HTTP 500 with no reason for the user."""
+    def boom(topic, language, version_type="standard"):
+        raise RuntimeError("synthetic unexpected boom")
+    monkeypatch.setattr(providers, "llm_draft_scenes", boom)
+    r = client.post("/api/videos/topic", headers={"Authorization": f"Bearer {token}"},
+                    json={"topic": "Unlucky zorpcaster topic", "language": "en",
+                          "version_type": "long"})
+    assert r.status_code == 503, r.text
+    detail = r.json()["detail"]
+    assert "Lesson generation failed internally" in detail
+    assert "synthetic unexpected boom" in detail
