@@ -11,6 +11,7 @@ passed off as a lesson video.
 import re
 import shutil
 import subprocess
+import traceback
 import uuid
 from pathlib import Path
 
@@ -281,14 +282,25 @@ def render_lesson(scenes, language, work_dir, out_path, tts_fn=None,
 
 
 def try_render_lesson(scenes, language, components=None) -> dict:
-    """Services entry point: honest unavailable unless ffmpeg+Pillow+TTS are ready."""
-    st = providers.render_status()
-    if not st["mp4_render_usable"]:
-        return {"ok": False, "reason": st["reason"]}
-    root = Path(providers.STORAGE_DIR)
-    job_dir = root / "videos" / uuid.uuid4().hex
-    out = job_dir / "lesson.mp4"
-    result = render_lesson(scenes, language, job_dir / "work", out, components=components)
-    if result.get("ok"):
-        result["path"] = str(Path("videos") / out.parent.name / "lesson.mp4")
-    return result
+    """Services entry point: honest unavailable unless ffmpeg+Pillow+TTS are ready.
+
+    NEVER raises. Live-observed on Windows: a renderer-environment failure
+    (ffmpeg binary/path, subprocess, filesystem) escaping this wrapper
+    turned lesson generation into an HTTP 500. The contract is now total:
+    any failure degrades to {ok: False, reason: "renderer error ..."} so
+    callers deliver the honest script-only lesson, and the traceback is
+    printed to the server log for diagnosis."""
+    try:
+        st = providers.render_status()
+        if not st["mp4_render_usable"]:
+            return {"ok": False, "reason": st["reason"]}
+        root = Path(providers.STORAGE_DIR)
+        job_dir = root / "videos" / uuid.uuid4().hex
+        out = job_dir / "lesson.mp4"
+        result = render_lesson(scenes, language, job_dir / "work", out, components=components)
+        if result.get("ok"):
+            result["path"] = str(Path("videos") / out.parent.name / "lesson.mp4")
+        return result
+    except Exception as e:
+        traceback.print_exc()
+        return {"ok": False, "reason": f"renderer error {type(e).__name__}: {str(e)[:160]}"}

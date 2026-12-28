@@ -80,9 +80,31 @@ Notes:
   HTTP-range seeking behind a CDN, serve `file_ref` keys from object
   storage with signed URLs instead (same token concept).
 
+## Troubleshooting: generation must never 500 because of the renderer
+
+Live-observed on Windows (Boyle's Law, `ENABLE_EDGE_TTS=1`): Generate returned
+**HTTP 500** instead of the honest script-only lesson. Cause class: a
+renderer-environment failure (ffmpeg binary/path resolution, subprocess,
+filesystem) escaping `try_render_lesson` — `render_lesson`'s own loop already
+caught exceptions, but the wrapper's pre-flight (`render_status`, paths,
+`mkdir`) did not. Hardening now guarantees the contract at every layer:
+
+- `try_render_lesson` **never raises**: any failure returns
+  `{ok: False, reason: "renderer error <Type>: <msg>"}` and prints the full
+  traceback to the server log (check the backend terminal for the exact line).
+- `_persist_generation` and `_try_upgrade_existing_render` also guard their
+  renderer calls, so a renderer crash degrades to `script_only` creation /
+  continued script serving — never a failed request.
+- The reason is **visible in the UI**: `video_out.render_reason` (parsed from
+  the provider label) is shown on the lesson page ("Renderer unavailable
+  reason: …"). If a lesson stays script-only after enabling TTS, that line —
+  plus the backend terminal traceback — names the exact environment fix
+  (reinstall optional requirements in the active venv, ffmpeg path, storage
+  permissions, TTS network reachability).
+
 ## Verification evidence
 
-- `tests/test_rendering.py` (5 tests): end-to-end render with a **test-only
+- `tests/test_rendering.py` (6 tests): end-to-end render with a **test-only
   tone TTS** (validates slides/ffmpeg/loudnorm/concat/VTT-timing honestly —
   not a claim about voice quality), VTT duration accuracy, honest
   unavailable-without-TTS, generation persistence (`kind=video`,

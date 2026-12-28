@@ -105,6 +105,13 @@ def experiment_out(exp: Experiment) -> dict:
 
 
 def video_out(v: Video) -> dict:
+    _prov = v.provider or ""
+    _marker = "render unavailable: "
+    _render_reason = None
+    if _marker in _prov:
+        _render_reason = _prov.split(_marker, 1)[1].strip()
+        if _render_reason.endswith(")"):
+            _render_reason = _render_reason[:-1].strip()
     return {
         "id": str(v.id), "equipment_code": v.equipment.code if v.equipment else None,
         "experiment_code": v.experiment.code if v.experiment else None,
@@ -115,6 +122,7 @@ def video_out(v: Video) -> dict:
         "times_served": v.times_served, "flag_reason": v.flag_reason or "",
         "subtitle_languages": [s.language for s in v.subtitles],
         "has_script": v.script_id is not None,
+        "render_reason": _render_reason,
     }
 
 
@@ -435,7 +443,10 @@ def _try_upgrade_existing_render(db, video, eq, language) -> bool:
         return False
     components = ([{"name": c.name} for c in sorted(eq.components, key=lambda x: x.sort_order)]
                   if eq is not None else [])
-    render = try_render_lesson(scenes, language, components=components)
+    try:
+        render = try_render_lesson(scenes, language, components=components)
+    except Exception:
+        return False  # renderer blew up: keep serving the script-only lesson
     if not render.get("ok"):
         return False
     # Keep any label prefix (e.g. "llm-draft:<model>; ") that preceded the
@@ -471,8 +482,11 @@ def _persist_generation(db, user_id, eq, exp, language, version_type, scenes,
     db.flush()
     # High-quality MP4 render when ffmpeg+Pillow+verified TTS are ready;
     # otherwise the same record is delivered honestly as script/storyboard.
-    render = try_render_lesson(scenes, language,
-                               components=[{"name": c.name} for c in sorted(eq.components, key=lambda x: x.sort_order)])
+    try:
+        render = try_render_lesson(scenes, language,
+                                   components=[{"name": c.name} for c in sorted(eq.components, key=lambda x: x.sort_order)])
+    except Exception as e:  # never let a renderer crash fail the whole generation (live-observed HTTP 500)
+        render = {"ok": False, "reason": f"renderer error {type(e).__name__}: {str(e)[:160]}"}
     rendered = bool(render.get("ok"))
     combined_hash = equipment_safety_hash(eq) + "|" + (experiment_safety_hash(exp) if exp else "")
     video = Video(equipment_id=eq.id, experiment_id=exp.id if exp else None, language=language,
