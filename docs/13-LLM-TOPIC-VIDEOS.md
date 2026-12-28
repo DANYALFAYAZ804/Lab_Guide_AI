@@ -149,10 +149,14 @@ renderer gate as above.
   UUID defaults (`models.guid_col`) — equipment-only lessons now store a
   true NULL `experiment_id` (previously a garbage UUID that would violate
   the FK on Postgres).
-- Generation endpoints never bare-500 (live-observed twice on Windows):
-  renderer failures degrade to script-only with `render_reason` (docs/11),
-  and any remaining unexpected error in `/api/videos/topic` or
-  `/api/videos/generate` is logged with a traceback and returned as an
-  honest 503 naming the failure. If you still see failures after pulling,
-  fully restart the backend process (an old process keeps serving old
-  code) and share the exact message/server-console traceback.
+- Generation endpoints never bare-500 (live-observed repeatedly on
+  Windows): renderer failures degrade to script-only with `render_reason`
+  (docs/11); unexpected errors in `/api/videos/topic` or
+  `/api/videos/generate` return an honest 503; and an app-wide exception
+  handler converts *any* remaining unhandled API error into a JSON 503
+  naming the failure (traceback logged server-side). `/api/health`
+  reports a `build` stamp (short git commit of the running code) — if
+  failures still look like the old bare 500, the serving process is stale
+  code: fully stop it (close its terminal; a leftover process holding
+  port 8000 makes the new one fail to bind) and start fresh, then verify
+  the build stamp. Share the exact message/server-console traceback.
