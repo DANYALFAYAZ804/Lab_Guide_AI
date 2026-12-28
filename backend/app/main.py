@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import time
+import traceback
 import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -767,7 +768,15 @@ def video_generate(body: DecideIn, db: Session = Depends(get_db), user: User = D
         raise HTTPException(403, "Lesson generation is currently disabled by an administrator.")
     eq = by_code(db, Equipment, body.equipment_code)
     exp = by_code(db, Experiment, body.experiment_code) if body.experiment_code else None
-    result = create_script_video(db, user.id, eq.id, exp.id if exp else None, body.language, body.version_type)
+    try:
+        result = create_script_video(db, user.id, eq.id, exp.id if exp else None, body.language, body.version_type)
+    except HTTPException:
+        raise
+    except Exception as e:  # never surface a bare 500 for generation (live-observed twice)
+        traceback.print_exc()
+        raise HTTPException(503, f"Lesson generation failed internally ({type(e).__name__}: {str(e)[:160]}). "
+                                 "The full error was logged on the server; please retry, and if it keeps "
+                                 "failing share this exact message.")
     if result["decision"] == "blocked_missing_safety":
         raise HTTPException(422, result["reason"])
     return result
@@ -781,7 +790,15 @@ def video_topic(body: TopicIn, db: Session = Depends(get_db), user: User = Depen
     for new topics."""
     if get_setting(db, "lesson_generation_enabled", True) is False:
         raise HTTPException(403, "Lesson generation is currently disabled by an administrator.")
-    result = create_topic_video(db, user.id, body.topic, body.language, body.version_type)
+    try:
+        result = create_topic_video(db, user.id, body.topic, body.language, body.version_type)
+    except HTTPException:
+        raise
+    except Exception as e:  # never surface a bare 500 for generation (live-observed twice)
+        traceback.print_exc()
+        raise HTTPException(503, f"Lesson generation failed internally ({type(e).__name__}: {str(e)[:160]}). "
+                                 "The full error was logged on the server; please retry, and if it keeps "
+                                 "failing share this exact message.")
     if result["decision"] == "llm_unavailable":
         reason = result.get("reason") or "not configured"
         # The .env instructions are only relevant for configuration problems;

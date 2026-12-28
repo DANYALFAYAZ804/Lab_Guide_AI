@@ -2,8 +2,8 @@
 
 > Updated 23 Dec 2026 on branch `arena/ddd3b0d3-lab-guide-ai` (from `main` @ PR #3 merge),
 > plus the Route-A MP4 renderer (docs/11) on the same branch.
-> **Verified:** backend pytest **92 passed** (TC-01…TC-11 + Phase 5–8 suites + 9 renderer
-> tests + 7 voice-pilot tests + 14 completion tests + 29 LLM-topic tests); frontend `next build` passes (**21 routes**
+> **Verified:** backend pytest **95 passed** (TC-01…TC-11 + Phase 5–8 suites + 9 renderer
+> tests + 7 voice-pilot tests + 14 completion tests + 32 LLM-topic tests); frontend `next build` passes (**21 routes**
 > incl. `/qa`, `/knowledge`, `/forgot-password`, `/reset-password`,
 > `/notifications`, MP4 player on `/videos/[id]`).
 > Docker/PostgreSQL/Redis deployments remain unverified in this sandbox (no Docker there) —
