@@ -37,7 +37,7 @@ def llm_status() -> dict:
     elif not c["configured"]:
         reason = "no LLM_API_KEY set; using rule-based local engine"
     elif not c["model"]:
-        reason = "LLM_MODEL not set"
+        reason = "LLM_MODEL not set (or set LLM_MODEL=auto to auto-discover a current model)"
     elif not c["verified"]:
         reason = "provider configured but not pilot-verified (set LLM_VERIFIED=1 only after docs/03 5.5 gate)"
     else:
@@ -46,36 +46,94 @@ def llm_status() -> dict:
             "key_configured": c["configured"], "base_url_host": c["base_url"].split("/")[2] if "://" in c["base_url"] else c["base_url"]}
 
 
-def _llm_chat(system: str, user: str, timeout: float = 60, temperature: float = 0.2) -> dict:
-    """One chat-completions call to the configured OpenAI-compatible API.
-    The single transport used by Tier-3 answers, topic-video drafting, and
-    the admin connection test - monkeypatchable in tests."""
-    st = llm_status()
-    if not st["usable"]:
-        return {"ok": False, "reason": st["reason"]}
+_MODEL_BAD_SUBSTRINGS = ("embed", "image", "tts", "aqa", "robotics", "vision")
+_MODEL_PREFERENCE = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash",
+                     "gpt-4o-mini", "gpt-4o", "llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+
+
+def _list_models() -> list:
+    """GET {base_url}/models -> [model ids] ([] on any failure)."""
     c = llm_config()
+    try:
+        r = httpx.get(f"{c['base_url'].rstrip('/')}/models",
+                      headers={"Authorization": f"Bearer {_env('LLM_API_KEY')}"}, timeout=15)
+        r.raise_for_status()
+        return [m.get("id") for m in (r.json().get("data") or []) if m.get("id")]
+    except Exception:
+        return []
+
+
+def _resolve_model(configured: str, exclude=()) -> str | None:
+    """Effective model id. 'auto' (or empty) discovers one from the provider's
+    /models list - necessary because public model ids get retired regularly
+    (observed live: gemini-2.0-flash AND gemini-2.5-flash both 404 with
+    'model not found' on the Gemini OpenAI-compatible endpoint)."""
+    if configured and configured != "auto":
+        return configured
+    ids = [i for i in _list_models() if i not in exclude
+           and not any(b in i.lower() for b in _MODEL_BAD_SUBSTRINGS)]
+    if not ids:
+        return None
+    for pref in _MODEL_PREFERENCE:
+        if pref in ids:
+            return pref
+    flash = [i for i in ids if "flash" in i.lower()]
+    return (flash or ids)[0]
+
+
+def _chat_once(c: dict, model: str, system: str, user: str, timeout: float, temperature: float) -> dict:
     try:
         r = httpx.post(
             f"{c['base_url'].rstrip('/')}/chat/completions",
             headers={"Authorization": f"Bearer {_env('LLM_API_KEY')}", "Content-Type": "application/json"},
-            json={"model": c["model"], "temperature": temperature,
+            json={"model": model, "temperature": temperature,
                   "messages": [{"role": "system", "content": system},
                                {"role": "user", "content": user}]},
             timeout=timeout,
         )
         r.raise_for_status()
         text = r.json()["choices"][0]["message"]["content"].strip()
-        return {"ok": True, "text": text, "model": c["model"]}
+        return {"ok": True, "text": text, "model": model, "http_code": 200}
     except httpx.HTTPStatusError as e:
-        # Actionable provider errors (observed live: Google returns 404 when a
-        # model id is retired/unknown, 401/403 when the key is rejected).
         code = e.response.status_code if e.response is not None else "?"
-        hint = {404: "model not found at this endpoint - check LLM_MODEL is a current, exact model id offered at LLM_BASE_URL (providers retire model ids; e.g. Gemini: gemini-2.5-flash)",
+        hint = {404: "model not found at this endpoint - check LLM_MODEL is a current, exact model id offered at LLM_BASE_URL (providers retire model ids), or set LLM_MODEL=auto to auto-discover",
                 401: "API key rejected - check LLM_API_KEY",
                 403: "API key forbidden - check LLM_API_KEY and provider permissions"}.get(code, "")
-        return {"ok": False, "reason": f"LLM provider HTTP {code}: {hint or e}"[:240]}
+        return {"ok": False, "http_code": code, "model": model,
+                "reason": f"LLM provider HTTP {code}: {hint or e}"[:260]}
     except Exception as e:  # provider down/rate-limited -> caller falls back honestly
-        return {"ok": False, "reason": f"LLM provider unavailable: {type(e).__name__}: {e}"[:200]}
+        return {"ok": False, "http_code": None, "model": model,
+                "reason": f"LLM provider unavailable: {type(e).__name__}: {e}"[:200]}
+
+
+def _llm_chat(system: str, user: str, timeout: float = 60, temperature: float = 0.2) -> dict:
+    """Chat-completions call with model self-healing: LLM_MODEL=auto discovers
+    a current chat model from the provider's /models list; a configured model
+    that 404s (retired id) triggers one discovery retry with a valid model.
+    The single transport for Tier-3 answers, topic drafting, the admin test."""
+    st = llm_status()
+    if not st["usable"]:
+        return {"ok": False, "reason": st["reason"]}
+    c = llm_config()
+    effective = _resolve_model(c["model"])
+    if not effective:
+        return {"ok": False, "reason": "LLM_MODEL=auto but the provider's /models list returned no usable chat model - set LLM_MODEL to an exact id from your provider dashboard"}
+    res = _chat_once(c, effective, system, user, timeout, temperature)
+    if res.get("ok"):
+        return res
+    if res.get("http_code") == 404 and c["model"] != "auto":
+        alt = _resolve_model("auto", exclude={effective})
+        if alt:
+            retry = _chat_once(c, alt, system, user, timeout, temperature)
+            if retry.get("ok"):
+                retry["note"] = (f"configured model '{effective}' returned 404 (retired?); "
+                                 f"auto-resolved to '{alt}' - pin LLM_MODEL={alt} in .env to make it explicit")
+                return retry
+            res = retry
+        ids = [i for i in _list_models() if i != effective][:6]
+        if ids:
+            res = dict(res, reason=(res["reason"] + f" Available models at provider: {', '.join(ids)}")[:300])
+    return res
 
 
 def llm_general_answer(question: str, language: str) -> dict:
