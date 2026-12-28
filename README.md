@@ -22,8 +22,12 @@ blocked in backend logic and by a database unique index).
   (live audit runner, 0–100 scoring, findings → fix → verify). Honest implemented-vs-external list:
   [`docs/10-BUILD-STATUS.md`](docs/10-BUILD-STATUS.md) — everything is code-complete; what remains is
   running it on real infra (voice-pilot listening, Docker host, IdP/SMTP values).
-  - Backend tests: **59 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites + renderer, voice-pilot,
-    and completion suites: PDF ingestion, mail/reset, Celery-eager, deployment shape, OIDC SSO).
+  - Backend tests: **69 passed** (critical cases TC-01…TC-11 + Phase 5–8 suites + renderer, voice-pilot,
+    completion, and LLM-topic suites).
+  - **Add your LLM key + any-topic videos** ([`docs/13-LLM-TOPIC-VIDEOS.md`](docs/13-LLM-TOPIC-VIDEOS.md)):
+    put `LLM_API_KEY`/`LLM_MODEL` in `backend/.env` (any OpenAI-compatible API), verify with Admin →
+    Test LLM connection — then the Video Library can generate lessons for *any* equipment/experiment:
+    approved matches serve the official record, new topics become clearly-labelled AI-draft lessons.
   - **Voice pilot kit** ([`docs/12-VOICE-PILOT.md`](docs/12-VOICE-PILOT.md)): `python -m app.voice_pilot`
     auditions the Edge voices (English/Urdu/Roman-Urdu-labelled) with network preflight, loudness
     analysis, and a human listening checklist — run it on your network before `ENABLE_EDGE_TTS=1`.

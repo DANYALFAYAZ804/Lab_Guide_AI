@@ -15,8 +15,8 @@ from collections import Counter
 from sqlalchemy import or_
 
 from .models import (
-    HIGH_RISK_WARNING, AgentExecutionLog, ContentVersion, Equipment, Experiment,
-    ExperimentEquipment, KnowledgeChunk, KnowledgeSource, Notification, User, Video,
+    HIGH_RISK_WARNING, AgentExecutionLog, ContentVersion, Department, Equipment, Experiment,
+    ExperimentEquipment, KnowledgeChunk, KnowledgeSource, Laboratory, Notification, User, Video,
     VideoGenerationJob, VideoScript, VideoStatusHistory,
     VideoSubtitle, equipment_safety_hash, experiment_safety_hash,
 )
@@ -416,6 +416,52 @@ def decide_video(db, equipment_id, experiment_id, language, version_type="standa
     return {"decision": "none", "can_generate_new": True}
 
 
+def _persist_generation(db, user_id, eq, exp, language, version_type, scenes,
+                        provider_prefix="", script_reason_prefix="Route-A script generation") -> dict:
+    """Shared tail of lesson creation: render (when ready) + persist script,
+    video, subtitles, history, notification. provider_prefix labels LLM-draft
+    topic lessons; empty for approved-database lessons (unchanged strings)."""
+    script = VideoScript(equipment_id=eq.id, experiment_id=exp.id if exp else None,
+                         language=language, version_type=version_type, scenes=scenes)
+    db.add(script)
+    db.flush()
+    # High-quality MP4 render when ffmpeg+Pillow+verified TTS are ready;
+    # otherwise the same record is delivered honestly as script/storyboard.
+    render = try_render_lesson(scenes, language,
+                               components=[{"name": c.name} for c in sorted(eq.components, key=lambda x: x.sort_order)])
+    rendered = bool(render.get("ok"))
+    combined_hash = equipment_safety_hash(eq) + "|" + (experiment_safety_hash(exp) if exp else "")
+    video = Video(equipment_id=eq.id, experiment_id=exp.id if exp else None, language=language,
+                  version_type=version_type,
+                  kind="video" if rendered else "script_only", status="active",
+                  content_versions_used={"equipment": eq.current_version,
+                                         "experiment": exp.current_version if exp else None},
+                  safety_hash_used=combined_hash, script_id=script.id,
+                  duration_seconds=render.get("duration_seconds") if rendered else 300,
+                  file_ref=render.get("path") if rendered else None,
+                  provider=(f"{provider_prefix}{render.get('provider')}" if rendered else
+                            f"{provider_prefix}internal-script-v1 (render unavailable: {str(render.get('reason', ''))[:120]})"))
+    db.add(video)
+    db.flush()
+    vtt_content = render.get("vtt") if rendered else _vtt_from_scenes(scenes, language)
+    db.add(VideoSubtitle(video_id=video.id, language=language, vtt_content=vtt_content))
+    video.history.append(VideoStatusHistory(from_status="", to_status="active",
+                                            reason=((f"{provider_prefix.strip()} " if provider_prefix else "")
+                                                    + (f"rendered MP4 via {render.get('provider')} (docs/11)"
+                                                       if rendered else
+                                                       f"{script_reason_prefix}; MP4 render unavailable: {render.get('reason', '')} (see docs/11)"))))
+    if user_id:
+        notify(db, [user_id], "Lesson ready",
+               f"Your {language} lesson for {eq.code} is ready in the Video Library.",
+               link=f"/videos/{video.id}", kind="video_ready")
+    log_agent(db, "VideoGenerationAgent", "script_created", details={"video_id": str(video.id)})
+    db.commit()
+    db.refresh(video)
+    return {"decision": "created", "video": video_out(video), "scenes": scenes,
+            "render": {"ok": rendered, "provider": render.get("provider"),
+                       "reason": None if rendered else render.get("reason")}}
+
+
 def run_generation_core(db, user_id, equipment_id, experiment_id, language, version_type="standard") -> dict:
     """Route-A generation core (no job bookkeeping - see jobs.py / wrapper below).
     Re-checks the library first - the only generation gate."""
@@ -442,44 +488,7 @@ def run_generation_core(db, user_id, equipment_id, experiment_id, language, vers
         db.commit()
         return {"decision": "script_fallback", "reason": "safety_validation_failed",
                 "problems": verdict["problems"]}
-    script = VideoScript(equipment_id=equipment_id, experiment_id=experiment_id,
-                         language=language, version_type=version_type, scenes=scenes)
-    db.add(script)
-    db.flush()
-    # High-quality MP4 render when ffmpeg+Pillow+verified TTS are ready;
-    # otherwise the same record is delivered honestly as script/storyboard.
-    render = try_render_lesson(scenes, language,
-                               components=[{"name": c.name} for c in sorted(eq.components, key=lambda x: x.sort_order)])
-    rendered = bool(render.get("ok"))
-    combined_hash = equipment_safety_hash(eq) + "|" + (experiment_safety_hash(exp) if exp else "")
-    video = Video(equipment_id=equipment_id, experiment_id=experiment_id, language=language,
-                  version_type=version_type,
-                  kind="video" if rendered else "script_only", status="active",
-                  content_versions_used={"equipment": eq.current_version,
-                                         "experiment": exp.current_version if exp else None},
-                  safety_hash_used=combined_hash, script_id=script.id,
-                  duration_seconds=render.get("duration_seconds") if rendered else 300,
-                  file_ref=render.get("path") if rendered else None,
-                  provider=(render.get("provider") if rendered else
-                            f"internal-script-v1 (render unavailable: {str(render.get('reason', ''))[:120]})"))
-    db.add(video)
-    db.flush()
-    vtt_content = render.get("vtt") if rendered else _vtt_from_scenes(scenes, language)
-    db.add(VideoSubtitle(video_id=video.id, language=language, vtt_content=vtt_content))
-    video.history.append(VideoStatusHistory(from_status="", to_status="active",
-                                            reason=(f"rendered MP4 via {render.get('provider')} (docs/11)"
-                                                    if rendered else
-                                                    f"Route-A script generation; MP4 render unavailable: {render.get('reason', '')} (see docs/11)")))
-    if user_id:
-        notify(db, [user_id], "Lesson ready",
-               f"Your {language} lesson for {eq.code} is ready in the Video Library.",
-               link=f"/videos/{video.id}", kind="video_ready")
-    log_agent(db, "VideoGenerationAgent", "script_created", details={"video_id": str(video.id)})
-    db.commit()
-    db.refresh(video)
-    return {"decision": "created", "video": video_out(video), "scenes": scenes,
-            "render": {"ok": rendered, "provider": render.get("provider"),
-                       "reason": None if rendered else render.get("reason")}}
+    return _persist_generation(db, user_id, eq, exp, language, version_type, scenes)
 
 
 def create_script_video(db, user_id, equipment_id, experiment_id, language, version_type="standard") -> dict:
@@ -508,6 +517,174 @@ def create_script_video(db, user_id, equipment_id, experiment_id, language, vers
         job.error = result.get("reason", "")
     db.commit()
     result["job_id"] = str(job.id)
+    return result
+
+
+# ---------------------------------------------------------------- topic videos (LLM-drafted, labelled)
+# Any-topic generation (docs/13): approved-DB matches ALWAYS go through the
+# normal approved path first. Only topics with no published DB match are
+# drafted by the LLM, structurally validated, stored against a DRAFT stub
+# equipment, and labelled "llm-draft" everywhere (provider field + injected
+# disclaimer). Staff can later promote the stub into the approved catalogue.
+TOPIC_DISCLAIMERS = {
+    "en": "AI-drafted general lesson - not from the approved lab database. Always follow your official lab SOP and your instructor's guidance.",
+    "ur": "یہ AI سے تیار کردہ عام سبق ہے — منظور شدہ لیب ڈیٹا بیس سے نہیں۔ ہمیشہ اپنی لیب کے سرکاری طریقہ کار (SOP) اور استاد کی رہنمائی پر عمل کریں۔",
+    "roman-ur": "Ye AI se banaya gaya aam lesson hai - approved lab database se nahi. Hamesha apni lab ke official SOP aur instructor ki rehnumai par amal karo.",
+}
+_SAFETY_TITLES = ("safety", "حفاظت")
+
+
+def _slugify_topic(topic: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (topic or "").lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)[:40].strip("-")
+    if not slug:  # e.g. Urdu-only topic name
+        import hashlib as _h
+        slug = "t" + _h.sha1((topic or "").encode("utf-8")).hexdigest()[:8]
+    return slug
+
+
+def validate_topic_scenes(raw) -> tuple:
+    """Structural validation for LLM-drafted topic scenes. Returns (scenes, problems).
+    This is NOT database safety verification (impossible for unknown topics) -
+    it enforces schema, safety-first ordering, and bans unsafe directives."""
+    problems = []
+    if not isinstance(raw, list) or not (6 <= len(raw) <= 10):
+        return None, [f"LLM script must have 6-10 scenes, got {len(raw) if isinstance(raw, list) else type(raw).__name__}"]
+    scenes = []
+    for i, s in enumerate(raw, 1):
+        if not isinstance(s, dict):
+            return None, [f"scene {i} is not an object"]
+        title = str(s.get("title") or "").strip()
+        narration = str(s.get("narration") or "").strip()
+        on_screen = str(s.get("on_screen_text") or s.get("visual") or "").strip()
+        if not title or not narration:
+            return None, [f"scene {i} missing title/narration"]
+        scenes.append({
+            "scene": i, "title": title,
+            "duration": str(s.get("duration") or "30-60 seconds"),
+            "visual": str(s.get("visual") or ""),
+            "narration": narration, "on_screen_text": on_screen or title,
+            "safety_callout": str(s.get("safety_callout") or ""),
+            "transition": str(s.get("transition") or "fade"),
+            "production_notes": str(s.get("production_notes") or
+                                   "LLM-drafted general lesson (unreviewed); labelled stills only."),
+        })
+    title_l = [s["title"].lower() for s in scenes]
+    safety_idx = next((i for i, t in enumerate(title_l)
+                       if any(k in t for k in _SAFETY_TITLES)), None)
+    if safety_idx is None:
+        problems.append("no safety-first scene (title must include 'Safety')")
+    elif safety_idx > 1:
+        problems.append("safety scene must come first (scene 1 or 2)")
+    blob = " ".join(f"{s['title']} {s['narration']} {s['on_screen_text']}" for s in scenes).lower()
+    if any(p in blob for p in UNSAFE_PHRASES):
+        problems.append("contains an unsafe directive")
+    if sum(len(s["narration"]) for s in scenes) < 400:
+        problems.append("narration too short to be a real lesson")
+    return (None if problems else scenes), problems
+
+
+def _topic_from_text(text: str) -> str:
+    """Extract the topic from a free-text video request (assistant path)."""
+    t = (text or "").strip()
+    patterns = [
+        r"(?i)\b(?:please\s+|plz\s+|kindly\s+)?(?:make|create|generate|prepare|show\s+me|i\s+want|give\s+me)?\s*(?:a\s+|an\s+|the\s+)?(?:video|lesson|lecture|tutorial|explainer)\s+(?:on|about|for|of)\s+",
+        r"(?i)\b(?:video|lesson)\s+(?:on|about|for)\s+",
+        r"(?i)\b(?:video|lesson)\s+(?:banao|bana\s*do|chahiye|dikhao|banaen|chahie)\b\s*[:\-]?\s*",
+        r"(?i)^(?:please\s+)?(?:video|lesson)\s*[:\-]\s*",
+    ]
+    for pat in patterns:
+        m = re.search(pat, t)
+        if m:
+            t = (t[:m.start()] + " " + t[m.end():]).strip()
+            break
+    # strip any remaining leading request filler ("Please create titration" -> "titration")
+    filler = re.compile(r"(?i)^(?:please|plz|kindly|make|create|generate|prepare|show me|i want|give me)\s+")
+    for _ in range(3):
+        t2 = filler.sub("", t).strip()
+        if t2 == t:
+            break
+        t = t2
+    t = re.sub(r"(?i)\s+(video|lesson|lecture)\s*$", "", t).strip(" .?!-")
+    return t[:160].strip()
+
+
+def _get_or_create_topic_stub(db, topic: str, user_id) -> Equipment:
+    slug = _slugify_topic(topic)
+    base = f"GEN-{slug}"
+    code, n = base[:50], 1
+    while True:
+        existing = db.query(Equipment).filter(Equipment.code == code).first()
+        if not existing:
+            dept = db.query(Department).first() or Department(name="General", code="GEN")
+            lab = db.query(Laboratory).first() or Laboratory(name="General Laboratory", code="GEN-LAB")
+            if dept.id is None:
+                db.add(dept); db.flush()
+            if lab.id is None:
+                db.add(lab); db.flush()
+            stub = Equipment(code=code, name_en=topic[:255], department_id=dept.id,
+                             laboratory_id=lab.id, category="AI-drafted general topic",
+                             description=(f"AI-drafted general topic '{topic}' pending staff review. "
+                                          "NOT an approved lab record - see linked lesson disclaimer."),
+                             safety_level="medium", status="draft",
+                             created_by=user_id)
+            db.add(stub)
+            db.flush()
+            return stub
+        if (existing.name_en or "").lower() == topic.lower():
+            return existing
+        n += 1
+        code = f"{base}-{n}"[:50]
+
+
+def create_topic_video(db, user_id, topic: str, language: str, version_type="standard", llm_fn=None) -> dict:
+    """Any-topic lesson: approved DB first (delegate), else LLM-drafted,
+    structurally validated, labelled draft stored on a GEN- stub record."""
+    topic = (topic or "").strip()
+    if len(topic) < 2:
+        return {"decision": "blocked", "reason": "Please describe the equipment or experiment topic (at least a few characters)."}
+    published = [e for e in resolve_equipment(db, topic) if e.status == "published"]
+    if len(published) > 1:
+        return {"decision": "clarify", "reason": "This topic matches several approved items - pick one:",
+                "options": [equipment_out(e) for e in published[:5]]}
+    if len(published) == 1:
+        eq = published[0]
+        res = run_generation_core(db, user_id, eq.id, None, language, version_type)
+        res.update({"source": "approved_db", "matched_equipment": equipment_out(eq)})
+        return res
+    # existing draft stub for the same topic -> duplicate prevention applies
+    stub = next((e for e in db.query(Equipment).filter(Equipment.code.like("GEN-%")).all()
+                 if (e.name_en or "").lower() == topic.lower()), None)
+    if stub:
+        existing = _active_exact(db, stub.id, None, language, version_type)
+        if existing:
+            existing.times_served = (existing.times_served or 0) + 1
+            db.commit()
+            return {"decision": "serve", "source": "llm_draft", "video": video_out(existing),
+                    "duplicate_prevented": True}
+    from .providers import llm_draft_scenes
+    draft = (llm_fn or llm_draft_scenes)(topic, language, version_type)
+    if not draft.get("ok"):
+        return {"decision": "llm_unavailable", "source": "llm_draft",
+                "reason": draft.get("reason") or "LLM unavailable"}
+    scenes, problems = validate_topic_scenes(draft.get("scenes"))
+    if problems:
+        log_agent(db, "SafetyValidationAgent", "topic_draft_rejected", details={"problems": problems})
+        db.commit()
+        return {"decision": "blocked", "source": "llm_draft",
+                "reason": "AI draft failed safety/structure validation: " + "; ".join(problems)}
+    disclaimer = TOPIC_DISCLAIMERS.get(language, TOPIC_DISCLAIMERS["en"])
+    for s in scenes:
+        if any(k in s["title"].lower() for k in _SAFETY_TITLES):
+            s["safety_callout"] = (disclaimer + " " + s["safety_callout"]).strip()
+            break
+    scenes[-1]["narration"] = (scenes[-1]["narration"].rstrip() + " " + disclaimer).strip()
+    stub = _get_or_create_topic_stub(db, topic, user_id)
+    result = _persist_generation(
+        db, user_id, stub, None, language, version_type, scenes,
+        provider_prefix=f"llm-draft:{draft.get('model') or 'llm'}; ",
+        script_reason_prefix="LLM-drafted general topic lesson")
+    result.update({"source": "llm_draft", "topic": topic})
     return result
 
 

@@ -15,6 +15,7 @@ export default function AdminPage() {
   const [report, setReport] = useState(null);
   const [settings, setSettings] = useState({});
   const [providers, setProviders] = useState(null);
+  const [llmTest, setLlmTest] = useState("");
   const [jobs, setJobs] = useState([]);
   const [sources, setSources] = useState([]);
   const [err, setErr] = useState("");
@@ -172,7 +173,10 @@ export default function AdminPage() {
 
       <h2 className="sec">Provider status (verified-only)</h2>
       {providers ? <div className="grid">
-        <div className="card"><h3>LLM</h3><p>{providers.llm.usable ? `Usable (${providers.llm.model})` : "Not usable"}</p><p className="muted">{providers.llm.reason}</p></div>
+        <div className="card"><h3>LLM</h3><p>{providers.llm.usable ? `Usable (${providers.llm.model})` : "Not usable"}</p><p className="muted">{providers.llm.reason}</p>
+          <p className="muted">API key: {providers.llm.key_configured ? "set (from env/.env)" : "not set — put LLM_API_KEY in backend/.env"}</p>
+          <button className="btn secondary" onClick={async (e) => { e.preventDefault(); try { const r = await post("/api/admin/providers/llm-test", {}); setLlmTest(r.ok ? `✓ LLM OK — ${r.model} (${r.latency_ms} ms, replied “${r.sample}”)` : `✗ ${r.reason}`); } catch (err) { setLlmTest(`✗ ${err.message}`); } }}>Test LLM connection</button>
+          {llmTest && <p className="muted">{llmTest}</p>}</div>
         <div className="card"><h3>Text-to-speech</h3><p>{providers.tts.usable ? "Edge TTS usable" : "Browser voice used"}</p><p className="muted">{providers.tts.reason}</p></div>
         <div className="card"><h3>Video rendering</h3><p>{providers.render.mp4_render_usable ? "MP4 render usable" : "Script/storyboard delivery"}</p><p className="muted">{providers.render.reason}</p></div>
         <div className="card"><h3>Storage</h3><p>{providers.storage.backend}</p><p className="muted">S3 configured: {String(providers.storage.s3_configured)}</p></div>

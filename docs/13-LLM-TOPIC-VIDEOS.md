@@ -1,0 +1,80 @@
+# 13 — LLM Keys + Any-Topic Video Generation
+
+Status: **implemented and test-verified** (10 tests: `tests/test_llm_topics.py`).
+Live-verified in the sandbox for DB-delegation and honest failure paths; a
+real LLM endpoint call requires your network + key (steps below).
+
+## Adding your LLM key (30 seconds)
+
+The key lives **only** on the server — never in frontend code, never returned
+by any API (Admin shows `key_configured: true/false`, never the value).
+
+1. Copy the LLM block from `.env.example` into `backend/.env`:
+   ```
+   LLM_API_KEY=sk-...your-key...
+   LLM_MODEL=gpt-4o-mini
+   LLM_BASE_URL=https://api.openai.com/v1
+   LLM_ENABLED=1
+   LLM_VERIFIED=1
+   ```
+   (`backend/.env` is loaded automatically at startup; real environment
+   variables override it. Restart the backend after editing.)
+2. Any **OpenAI-compatible** API works by changing base URL + model — e.g.
+   OpenAI, Groq, Together, or a local Ollama (`LLM_BASE_URL=http://localhost:11434/v1`, `LLM_MODEL=llama3.1`).
+3. Verify: **Admin → Provider status → Test LLM connection** (platform_admin)
+   runs a live probe and reports model + latency, or the exact failure.
+
+`LLM_VERIFIED=1` is the pilot gate from the blueprint: set it only after the
+test button succeeds once. Without all of KEY + MODEL + ENABLED + VERIFIED,
+the LLM features stay off and the app says why.
+
+## How any-topic videos work
+
+Entry points: Video Library → "Any topic lesson" form, or ask the assistant
+*"make a video on X"*.
+
+1. **Approved database first.** The topic is resolved against published
+   equipment (names + aliases). One match → the normal approved-lesson flow
+   (library check → serve or generate the official record; no LLM involved).
+   Several matches → the assistant asks which one (never silently assumes).
+2. **Only if there is no DB match**, the LLM drafts an 8-scene script
+   (safety-first order, strict JSON schema) under hard prompt rules: no
+   invented model numbers, brands, prices, specifications, readings or
+   expected results; quantities stay generic; lab-specific rules deferred
+   to the official SOP/instructor.
+3. **Structural validation** (`validate_topic_scenes`): schema complete,
+   safety scene first, no unsafe directives, real narration length.
+   Failures are rejected and logged — nothing is served.
+4. **Labelled storage.** The draft is stored against a `GEN-…` **draft**
+   equipment stub (staff can later review/promote it into the approved
+   catalogue via the normal content workflow). The video's provider reads
+   `llm-draft:<model>; …`, the library shows an **AI draft** badge, the
+   lesson page shows a warning banner, and a disclaimer is injected into
+   the safety callout *and* the final scene (so it is also narrated and
+   subtitled): *"AI-drafted general lesson — not from the approved lab
+   database. Always follow your official lab SOP and your instructor's guidance."*
+5. **Rendering** uses the exact docs/11 pipeline: real MP4 when
+   ffmpeg+Pillow+verified TTS are ready, otherwise script/storyboard —
+   labelled either way. Repeat requests for the same topic serve the
+   existing lesson (duplicate prevention, LLM not called again).
+
+Honest limit: structural validation is **not** database safety verification
+(impossible for unknown topics). That is precisely why these lessons are
+labelled drafts with the SOP/instructor deferral, while approved-database
+lessons remain the only "official" records.
+
+## Verification evidence
+
+- `tests/test_llm_topics.py` (10 tests): topic extraction, scene validation
+  rules, labelled draft creation + disclaimer injection, duplicate-serve
+  without a second LLM call, DB-match delegation (LLM never called),
+  LLM-off creates nothing, endpoint 503-with-instructions when unconfigured,
+  llm-test endpoint (admin-only, key never echoed).
+- Live sandbox smoke: topic "Centrifuge" matched approved alias → official
+  EQ-PHY-003 lesson generated; "Autoclave" → EQ-CHEM-002. With a fake key
+  set, Admin's LLM test reported the sandbox's TLS block honestly
+  (`LLM provider unavailable …` in 45 ms) instead of pretending success.
+- Also fixed en route: nullable FK guid columns no longer receive random
+  UUID defaults (`models.guid_col`) — equipment-only lessons now store a
+  true NULL `experiment_id` (previously a garbage UUID that would violate
+  the FK on Postgres).

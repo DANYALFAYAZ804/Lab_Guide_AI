@@ -1,4 +1,11 @@
 import os
+
+try:  # .env support (backend/.env or repo-root .env); real env vars always win
+    from dotenv import find_dotenv, load_dotenv
+    load_dotenv(find_dotenv(usecwd=True), override=False)
+except Exception:
+    pass
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, declarative_base
 

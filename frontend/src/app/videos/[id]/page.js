@@ -44,6 +44,12 @@ export default function VideoDetail({ params }) {
             ⚑ Report a problem</button>)}
       </div>
       {flagged && <div className="okbox">Thank you — this lesson is now flagged and removed from serving until staff review it.</div>}
+      {String(d.provider || "").includes("llm-draft") && (
+        <div className="disclose" style={{ marginTop: 14 }}>
+          ⚠ <strong>AI-drafted general lesson.</strong> This topic was not in the approved lab database when it was generated,
+          so this lesson is a labelled draft — <strong>not</strong> an approved record. Always follow your official lab SOP
+          and your instructor&apos;s guidance, and ask staff before using any equipment. Staff can review and promote it in Admin.
+        </div>)}
       {d.kind === "script_only" && (
         <div className="disclose" style={{ marginTop: 14 }}>
           This is a complete <strong>script + storyboard</strong> lesson record. MP4 rendering was not available when this
