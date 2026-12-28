@@ -223,6 +223,68 @@ def test_llm_chat_404_gives_model_hint(monkeypatch):
         raise httpx.HTTPStatusError("404 Not Found", request=req, response=httpx.Response(404, request=req))
 
     monkeypatch.setattr(providers.httpx, "post", _raise)
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: httpx.Response(200, json={"data": []}))
     res = providers._llm_chat("s", "u")
     assert res["ok"] is False
     assert "404" in res["reason"] and "model" in res["reason"].lower()
+
+
+def _llm_env(monkeypatch, model):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", model)
+    monkeypatch.setenv("LLM_ENABLED", "1")
+    monkeypatch.setenv("LLM_VERIFIED", "1")
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+
+
+def _resp(status, payload=None, url="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"):
+    import httpx
+    req = httpx.Request("POST", url)
+    return httpx.Response(status, json=payload or {}, request=req)
+
+
+def test_llm_auto_model_discovery(monkeypatch):
+    import httpx
+    _llm_env(monkeypatch, "auto")
+    seen = {}
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: _resp(200, {"data": [
+        {"id": "text-embedding-004"}, {"id": "gemini-3-flash-preview"}, {"id": "gemini-2.5-flash-lite"}]},
+        url="https://generativelanguage.googleapis.com/v1beta/openai/models"))
+    def _post(url, headers=None, json=None, timeout=None):
+        seen["model"] = json["model"]
+        return _resp(200, {"choices": [{"message": {"content": "OK"}}]})
+    monkeypatch.setattr(providers.httpx, "post", _post)
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is True
+    assert seen["model"] == "gemini-2.5-flash-lite"  # preferred known id, embedding filtered out
+
+
+def test_llm_404_retries_with_discovered_model(monkeypatch):
+    _llm_env(monkeypatch, "gemini-2.5-flash")  # retired id -> 404 first try
+    calls = {"n": 0}
+    def _post(url, headers=None, json=None, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _resp(404, {"error": "model not found"})
+        assert json["model"] == "gemini-3-flash-preview"
+        return _resp(200, {"choices": [{"message": {"content": "hello"}}]})
+    monkeypatch.setattr(providers.httpx, "post", _post)
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: _resp(
+        200, {"data": [{"id": "gemini-3-flash-preview"}]},
+        url="https://generativelanguage.googleapis.com/v1beta/openai/models"))
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is True and res["text"] == "hello"
+    assert res["model"] == "gemini-3-flash-preview"
+    assert "auto-resolved" in res.get("note", "")
+
+
+def test_llm_404_lists_available_models(monkeypatch):
+    _llm_env(monkeypatch, "gemini-2.5-flash")
+    monkeypatch.setattr(providers.httpx, "post", lambda *a, **k: _resp(404, {"error": "nope"}))
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: _resp(
+        200, {"data": [{"id": "gemini-3-flash-preview"}, {"id": "gemini-3-pro-preview"}]},
+        url="https://generativelanguage.googleapis.com/v1beta/openai/models"))
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is False
+    assert "gemini-3-flash-preview" in res["reason"]  # user sees valid ids to pin

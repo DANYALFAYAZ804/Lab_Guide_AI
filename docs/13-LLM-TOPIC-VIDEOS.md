@@ -67,10 +67,14 @@ lessons remain the only "official" records.
 
 - **HTTP 404 from the provider** (observed live with Gemini): the request
   reached the provider and the key was accepted — 404 means the **model id
-  does not exist** (providers retire model IDs; `gemini-2.0-flash` returned
-  404 in Dec 2026). Fix: set `LLM_MODEL` to a current ID from the provider's
-  dashboard (Gemini: `gemini-2.5-flash`), restart the backend, retest.
-  `_llm_chat` now turns 404/401/403 into plain-language hints.
+  does not exist**. Providers retire model IDs often (`gemini-2.0-flash`
+  *and* `gemini-2.5-flash` both 404ed in Dec 2026). Robust fix:
+  **`LLM_MODEL=auto`** — the app discovers a current chat model from the
+  provider's `/models` list (preferring known Flash ids, filtering out
+  embedding/image/TTS models). Even with a pinned model set, a 404 triggers
+  one auto-discovery retry, and persistent failures list the available ids.
+  The Admin test button reports the model actually used. `_llm_chat` also
+  turns 401/403 into plain-language key hints.
 - **401/403**: key rejected — re-copy `LLM_API_KEY` (no spaces/quotes).
 - **"LLM provider unavailable … TLS/ConnectError"**: network/proxy cannot
   reach the provider host from the server machine.
