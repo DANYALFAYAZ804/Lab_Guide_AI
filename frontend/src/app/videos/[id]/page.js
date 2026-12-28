@@ -52,9 +52,11 @@ export default function VideoDetail({ params }) {
         </div>)}
       {d.kind === "script_only" && (
         <div className="disclose" style={{ marginTop: 14 }}>
-          This is a complete <strong>script + storyboard</strong> lesson record. MP4 rendering was not available when this
-          lesson was generated (needs ffmpeg + a verified TTS voice — see Admin → Provider status), and the system does not
-          pretend otherwise. Use <strong>Listen to narration</strong> below, or regenerate once rendering is configured.
+          This is a complete <strong>script + storyboard</strong> lesson record, not a video. A narrated MP4 is only
+          rendered when the server has ffmpeg + Pillow + a pilot-verified TTS voice enabled
+          (<code>ENABLE_EDGE_TTS=1</code>, see Admin → Provider status and docs/11–12) — the system does not pretend
+          otherwise. Use <strong>Listen to narration</strong> below for now; once an admin enables rendering,
+          generating this topic again <strong>automatically upgrades this same lesson to MP4</strong>.
         </div>)}
       {d.kind === "video" && (
         <div style={{ marginTop: 16 }}>

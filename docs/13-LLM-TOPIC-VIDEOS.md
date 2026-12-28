@@ -1,6 +1,6 @@
 # 13 — LLM Keys + Any-Topic Video Generation
 
-Status: **implemented and test-verified** (23 tests: `tests/test_llm_topics.py`).
+Status: **implemented and test-verified** (28 tests: `tests/test_llm_topics.py`).
 Live-verified in the sandbox for DB-delegation and honest failure paths; a
 real LLM endpoint call requires your network + key (steps below).
 
@@ -63,6 +63,33 @@ Honest limit: structural validation is **not** database safety verification
 labelled drafts with the SOP/instructor deferral, while approved-database
 lessons remain the only "official" records.
 
+## "Why written scenes instead of a video?" + getting the exact experiment
+
+A lesson page showing **Script / storyboard** (`kind="script_only"`) means the
+MP4 renderer was not ready on the server at generation time. A narrated MP4
+needs **all three**: ffmpeg, Pillow, and a pilot-verified TTS voice
+(`ENABLE_EDGE_TTS=1`, docs/11–12; install `requirements-optional.txt`, listen
+to the voice pilot clips, then enable). Admin → Provider status shows exactly
+what is missing. When rendering later becomes ready, regenerating the same
+topic **upgrades the existing lesson to MP4 in place**
+(`_try_upgrade_existing_render`) — no need to delete anything. Note what an
+MP4 here *is*: narrated scene slides with timed subtitles (docs/11), not
+filmed footage of hands performing the experiment — no part of this stack
+fabricates documentary footage.
+
+For the **exact experiment** (e.g. Boyle's Law): the topic `To demonstrate
+Boyle's Law (Isothermic Expansion) Equipment: BOYLE'S LAW Apparatus` resolves
+to the approved catalogue record **EQ-PHY-021 / EXP-PHY-021** (seeded standard
+textbook method — fixed trapped air, vary pressure slowly at constant
+temperature, record P vs column length, test P·V = constant — with *no*
+invented specs or readings; adapt the steps to your institute's SOP for the
+apparatus actually fitted). `create_topic_video` passes the single linked
+experiment into generation, so the lesson teaches the experiment's own steps,
+expected results and calculations, labelled **approved_db**, with no LLM
+draft involved. Existing databases gain the record automatically on the next
+startup (`seed()` backfill, idempotent). Real MP4 for it follows the same
+renderer gate as above.
+
 ## Troubleshooting
 
 - **HTTP 404 from the provider** (observed live with Gemini): the request
@@ -105,7 +132,11 @@ lessons remain the only "official" records.
 
 ## Verification evidence
 
-- `tests/test_llm_topics.py` (10 tests): topic extraction, scene validation
+- `tests/test_llm_topics.py` (28 tests): topic extraction, scene validation,
+  LLM model discovery/404/503 fallback chain, tolerant JSON parsing +
+  corrective retry, Urdu-script prompt enforcement, word-boundary catalogue
+  resolution, Boyle's Law seed backfill + exact-experiment delegation, and
+  script-only→MP4 in-place upgrade when the renderer becomes ready;
   rules, labelled draft creation + disclaimer injection, duplicate-serve
   without a second LLM call, DB-match delegation (LLM never called),
   LLM-off creates nothing, endpoint 503-with-instructions when unconfigured,

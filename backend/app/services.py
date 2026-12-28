@@ -156,7 +156,12 @@ def resolve_equipment(db, query: str):
             score = 3
         else:
             tokens = [t for t in re.findall(r"[a-z0-9\u0600-\u06FF]+", q) if len(t) > 2]
-            hits = sum(1 for t in tokens if t in hay)
+            # Whole-word hits only: raw substring scoring made "the" match
+            # inside "isothermic" (Boyle's Law alias), so unrelated questions
+            # suddenly resolved to Boyle's apparatus (regression tests TC-08
+            # and the centrifuge-explanation test caught this).
+            hits = sum(1 for t in tokens
+                       if re.search(r"\b" + re.escape(t) + r"\b", hay))
             score = hits
         if score:
             scored.append((score, eq))
@@ -416,6 +421,45 @@ def decide_video(db, equipment_id, experiment_id, language, version_type="standa
     return {"decision": "none", "can_generate_new": True}
 
 
+def _try_upgrade_existing_render(db, video, eq, language) -> bool:
+    """Upgrade a script_only lesson to a rendered MP4 in place when the
+    renderer has become ready since it was generated (e.g. an admin later
+    installs ffmpeg/Pillow and enables a verified TTS voice). Without this,
+    duplicate-prevention would serve the written script forever and look
+    like video generation is broken. Returns True when upgraded."""
+    if video is None or video.kind == "video" or not video.script_id:
+        return False
+    script = db.query(VideoScript).filter(VideoScript.id == video.script_id).first()
+    scenes = script.scenes if script else None
+    if not scenes:
+        return False
+    components = ([{"name": c.name} for c in sorted(eq.components, key=lambda x: x.sort_order)]
+                  if eq is not None else [])
+    render = try_render_lesson(scenes, language, components=components)
+    if not render.get("ok"):
+        return False
+    # Keep any label prefix (e.g. "llm-draft:<model>; ") that preceded the
+    # old script-only provider string; replace the rest with the renderer.
+    base = (video.provider or "").split("internal-script-v1")[0].strip().rstrip(";").strip()
+    video.provider = (base + "; " if base else "") + str(render.get("provider") or "mp4-render-v1")
+    video.kind = "video"
+    video.file_ref = render.get("path")
+    video.duration_seconds = render.get("duration_seconds") or video.duration_seconds
+    if render.get("vtt"):
+        subs = db.query(VideoSubtitle).filter(VideoSubtitle.video_id == video.id,
+                                              VideoSubtitle.language == language).all()
+        if subs:
+            for s in subs:
+                s.vtt_content = render["vtt"]
+        else:
+            db.add(VideoSubtitle(video_id=video.id, language=language, vtt_content=render["vtt"]))
+    video.history.append(VideoStatusHistory(
+        from_status=video.status, to_status=video.status,
+        reason=f"Upgraded script-only lesson to rendered MP4 via {render.get('provider')} "
+               f"(docs/11) after the renderer became ready"))
+    return True
+
+
 def _persist_generation(db, user_id, eq, exp, language, version_type, scenes,
                         provider_prefix="", script_reason_prefix="Route-A script generation") -> dict:
     """Shared tail of lesson creation: render (when ready) + persist script,
@@ -466,11 +510,16 @@ def run_generation_core(db, user_id, equipment_id, experiment_id, language, vers
     """Route-A generation core (no job bookkeeping - see jobs.py / wrapper below).
     Re-checks the library first - the only generation gate."""
     existing = _active_exact(db, equipment_id, experiment_id, language, version_type)
+    eq = db.query(Equipment).filter(Equipment.id == equipment_id).first()
     if existing:
+        upgraded = _try_upgrade_existing_render(db, existing, eq, language)
         existing.times_served = (existing.times_served or 0) + 1
         db.commit()
-        return {"decision": "serve", "video": video_out(existing), "duplicate_prevented": True}
-    eq = db.query(Equipment).filter(Equipment.id == equipment_id).first()
+        db.refresh(existing)
+        out = {"decision": "serve", "video": video_out(existing), "duplicate_prevented": True}
+        if upgraded:
+            out["upgraded"] = True
+        return out
     exp = db.query(Experiment).filter(Experiment.id == experiment_id).first() if experiment_id else None
     if eq is None:
         return {"decision": "script_fallback", "reason": "equipment_not_found"}
@@ -649,7 +698,12 @@ def create_topic_video(db, user_id, topic: str, language: str, version_type="sta
                 "options": [equipment_out(e) for e in published[:5]]}
     if len(published) == 1:
         eq = published[0]
-        res = run_generation_core(db, user_id, eq.id, None, language, version_type)
+        # Exact experiment when the approved record links exactly one:
+        # the lesson then teaches the experiment's own steps/objective
+        # from the database instead of a generic equipment walkthrough.
+        linked = linked_experiments(db, eq.id)
+        exp_id = linked[0].id if len(linked) == 1 else None
+        res = run_generation_core(db, user_id, eq.id, exp_id, language, version_type)
         res.update({"source": "approved_db", "matched_equipment": equipment_out(eq)})
         return res
     # existing draft stub for the same topic -> duplicate prevention applies
@@ -658,10 +712,15 @@ def create_topic_video(db, user_id, topic: str, language: str, version_type="sta
     if stub:
         existing = _active_exact(db, stub.id, None, language, version_type)
         if existing:
+            upgraded = _try_upgrade_existing_render(db, existing, stub, language)
             existing.times_served = (existing.times_served or 0) + 1
             db.commit()
-            return {"decision": "serve", "source": "llm_draft", "video": video_out(existing),
-                    "duplicate_prevented": True}
+            db.refresh(existing)
+            out = {"decision": "serve", "source": "llm_draft", "video": video_out(existing),
+                   "duplicate_prevented": True}
+            if upgraded:
+                out["upgraded"] = True
+            return out
     from .providers import llm_draft_scenes
     draft = (llm_fn or llm_draft_scenes)(topic, language, version_type)
     if not draft.get("ok"):
