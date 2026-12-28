@@ -205,3 +205,24 @@ def test_llm_draft_scenes_gate_offline(monkeypatch):
     _clear_llm_env(monkeypatch)
     res = providers.llm_draft_scenes("centrifuge", "en")
     assert res["ok"] is False  # honest gate, no network attempted
+
+
+def test_llm_chat_404_gives_model_hint(monkeypatch):
+    """Live-observed: Google Gemini returns HTTP 404 for retired model ids.
+    The error handed to users/admins must say so, not just 'unavailable'."""
+    import httpx
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "gemini-2.0-flash")
+    monkeypatch.setenv("LLM_ENABLED", "1")
+    monkeypatch.setenv("LLM_VERIFIED", "1")
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+
+    def _raise(*a, **k):
+        req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+        raise httpx.HTTPStatusError("404 Not Found", request=req, response=httpx.Response(404, request=req))
+
+    monkeypatch.setattr(providers.httpx, "post", _raise)
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is False
+    assert "404" in res["reason"] and "model" in res["reason"].lower()

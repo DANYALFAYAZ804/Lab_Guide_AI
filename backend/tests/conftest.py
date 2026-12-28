@@ -4,6 +4,11 @@ import tempfile
 _dbfile = os.path.join(tempfile.mkdtemp(), "test_labguide.db")
 os.environ["DATABASE_URL"] = f"sqlite:///{_dbfile}"
 os.environ["JWT_SECRET"] = "test-secret"
+# Hermetic tests: a developer's local backend/.env must never enable real LLM
+# calls during pytest (dotenv loads with override=False, so pre-set wins).
+os.environ["LLM_ENABLED"] = "0"
+os.environ["LLM_VERIFIED"] = "0"
+os.environ.pop("LLM_API_KEY", None)
 
 import pytest
 from fastapi.testclient import TestClient
