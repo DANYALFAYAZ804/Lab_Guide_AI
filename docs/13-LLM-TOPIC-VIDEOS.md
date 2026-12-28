@@ -63,6 +63,18 @@ Honest limit: structural validation is **not** database safety verification
 labelled drafts with the SOP/instructor deferral, while approved-database
 lessons remain the only "official" records.
 
+## Troubleshooting
+
+- **HTTP 404 from the provider** (observed live with Gemini): the request
+  reached the provider and the key was accepted — 404 means the **model id
+  does not exist** (providers retire model IDs; `gemini-2.0-flash` returned
+  404 in Dec 2026). Fix: set `LLM_MODEL` to a current ID from the provider's
+  dashboard (Gemini: `gemini-2.5-flash`), restart the backend, retest.
+  `_llm_chat` now turns 404/401/403 into plain-language hints.
+- **401/403**: key rejected — re-copy `LLM_API_KEY` (no spaces/quotes).
+- **"LLM provider unavailable … TLS/ConnectError"**: network/proxy cannot
+  reach the provider host from the server machine.
+
 ## Verification evidence
 
 - `tests/test_llm_topics.py` (10 tests): topic extraction, scene validation

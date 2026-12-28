@@ -66,6 +66,14 @@ def _llm_chat(system: str, user: str, timeout: float = 60, temperature: float = 
         r.raise_for_status()
         text = r.json()["choices"][0]["message"]["content"].strip()
         return {"ok": True, "text": text, "model": c["model"]}
+    except httpx.HTTPStatusError as e:
+        # Actionable provider errors (observed live: Google returns 404 when a
+        # model id is retired/unknown, 401/403 when the key is rejected).
+        code = e.response.status_code if e.response is not None else "?"
+        hint = {404: "model not found at this endpoint - check LLM_MODEL is a current, exact model id offered at LLM_BASE_URL (providers retire model ids; e.g. Gemini: gemini-2.5-flash)",
+                401: "API key rejected - check LLM_API_KEY",
+                403: "API key forbidden - check LLM_API_KEY and provider permissions"}.get(code, "")
+        return {"ok": False, "reason": f"LLM provider HTTP {code}: {hint or e}"[:240]}
     except Exception as e:  # provider down/rate-limited -> caller falls back honestly
         return {"ok": False, "reason": f"LLM provider unavailable: {type(e).__name__}: {e}"[:200]}
 
