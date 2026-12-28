@@ -675,3 +675,35 @@ def test_topic_endpoint_unexpected_error_is_not_bare_500(client, token, monkeypa
     detail = r.json()["detail"]
     assert "Lesson generation failed internally" in detail
     assert "synthetic unexpected boom" in detail
+
+
+def test_global_exception_handler_returns_reason_not_bare_500(token, monkeypatch):
+    """Bare HTTP 500 kept being reported live even with endpoint-level
+    guards - an exception outside the service call (settings lookup,
+    middleware layer) escaped them. The app-wide handler must convert
+    ANY unhandled error into a diagnosable JSON 503."""
+    from fastapi.testclient import TestClient
+
+    from app import main as main_module
+    from app.main import app as fastapi_app
+
+    def boom(*a, **k):
+        raise RuntimeError("synthetic settings-layer boom")
+    monkeypatch.setattr(main_module, "get_setting", boom)
+    c = TestClient(fastapi_app, raise_server_exceptions=False)
+    r = c.post("/api/videos/topic", headers={"Authorization": f"Bearer {token}"},
+               json={"topic": "Global handler zorpcaster", "language": "en",
+                     "version_type": "long"})
+    assert r.status_code == 503, r.text
+    detail = r.json()["detail"]
+    assert "Internal server error" in detail
+    assert "synthetic settings-layer boom" in detail
+
+
+def test_health_reports_running_build(client):
+    """Stale-process diagnosis: /api/health must stamp which code build is
+    actually serving, so a bare failure can be attributed correctly."""
+    r = client.get("/api/health")
+    assert r.status_code == 200, r.text
+    build = r.json().get("build")
+    assert isinstance(build, str) and build.strip()

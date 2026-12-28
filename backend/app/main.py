@@ -8,11 +8,13 @@ import hashlib
 import json
 import os
 import secrets
+import subprocess
 import time
 import traceback
 import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -82,6 +84,46 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 app.add_middleware(RateLimitMiddleware)
+
+
+def _detect_build() -> str:
+    """Short git commit of the running code, for /api/health diagnostics.
+
+    Repeated bare-500 reports traced to stale backend processes serving old
+    code after a pull; this stamp lets anyone verify in one request which
+    code is actually running (env LABGUIDE_BUILD overrides)."""
+    env = os.environ.get("LABGUIDE_BUILD")
+    if env:
+        return env.strip()[:60]
+    try:
+        repo = Path(__file__).resolve().parents[2]
+        out = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=3)
+        sha = (out.stdout or "").strip()
+        if out.returncode == 0 and sha:
+            return sha
+    except Exception:
+        pass
+    return "unknown"
+
+
+BUILD_ID = _detect_build()
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    """Last-resort guard (live-observed bare HTTP 500s on Windows): no
+    unhandled error anywhere in the API may surface without a reason.
+    Log the traceback and return an honest JSON detail the UI displays.
+    HTTPException keeps its own status handling. Seeing the OLD bare
+    'Request failed (500)' after this change means the serving process
+    is stale code - fully restart the backend (see /api/health build)."""
+    traceback.print_exc()
+    return JSONResponse(
+        {"detail": (f"Internal server error ({type(exc).__name__}: {str(exc)[:160]}). "
+                    "The full error was logged on the server; please retry, and if it keeps "
+                    "failing share this exact message.")},
+        status_code=503)
 
 
 @app.on_event("startup")
@@ -197,7 +239,7 @@ def root():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "service": "labguide-api",
+    return {"status": "ok", "service": "labguide-api", "build": BUILD_ID,
             "llm_provider": "rule-based-local (no external model configured)",
             "video_backend": "route-a-script (ffmpeg renderer not enabled in this environment)"}
 
