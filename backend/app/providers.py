@@ -6,7 +6,10 @@ Until then every function reports unavailable honestly and callers fall back to
 the deterministic local engine / script delivery. Secrets never leave the server
 and are never returned by status endpoints.
 """
+import ast
+import json
 import os
+import re
 import shutil
 import time
 
@@ -239,6 +242,143 @@ def llm_general_answer(question: str, language: str) -> dict:
     return _llm_chat(system, f"Language: {language}. Question: {question}", timeout=30)
 
 
+def _try_parse_jsonish(candidate: str):
+    """Parse a candidate reply: JSON allowing literal control characters in
+    strings (a very common LLM slip), trailing-comma-repaired JSON, then
+    Python-literal (single-quoted dicts). Returns (ok, value)."""
+    variants = [candidate]
+    repaired = re.sub(r",(\s*[}\]])", r"\1", candidate)
+    if repaired != candidate:
+        variants.append(repaired)
+    for v in variants:
+        try:
+            return True, json.loads(v, strict=False)
+        except Exception:
+            pass
+    for v in variants:
+        try:
+            val = ast.literal_eval(v)
+            if isinstance(val, (dict, list)):
+                return True, val
+        except Exception:
+            pass
+    return False, None
+
+
+def _balanced_slice(text: str, start: int):
+    """Substring from `start` to its matching close-brace/bracket, respecting
+    JSON strings (so prose before/after the JSON is ignored). Returns the
+    incomplete tail if the reply was truncated."""
+    stack, in_str, esc = [], False, False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack:
+                return None
+            opener = stack.pop()
+            if (opener == "{" and ch != "}") or (opener == "[" and ch != "]"):
+                return None
+            if not stack:
+                return text[start:i + 1]
+    return text[start:]
+
+
+def _close_truncated(s: str) -> str:
+    """Close a reply truncated mid-string/mid-object (output-token limit):
+    terminate the dangling string, drop a dangling comma, close brackets."""
+    stack, in_str, esc = [], False, False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]" and stack:
+            stack.pop()
+    out = s + ('"' if in_str else "")
+    out = re.sub(r",\s*$", "", out)
+    while stack:
+        out += "}" if stack.pop() == "{" else "]"
+    return out
+
+
+def _scenes_from_payload(payload):
+    if isinstance(payload, list):
+        return payload if payload else None
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            if isinstance(k, str) and k.lower() == "scenes" and isinstance(v, list) and v:
+                return v
+    return None
+
+
+def _extract_scenes(text: str):
+    """Best-effort extraction of a scenes list from a raw LLM reply.
+    Tolerates markdown fences, surrounding prose, a bare array root,
+    literal line breaks inside strings, trailing commas, single-quoted
+    JSON, and truncated output. Returns the scenes list or None."""
+    if not text:
+        return None
+    cleaned = re.sub(r"```(?:json)?", "", text, flags=re.I).strip()
+    candidates = []
+
+    def _add(c):
+        if c and c not in candidates:
+            candidates.append(c)
+
+    _add(cleaned)
+    starts = [i for i, ch in enumerate(cleaned) if ch in "{["]
+    if starts:
+        _add(_balanced_slice(cleaned, starts[0]))
+    if "{" in cleaned and "}" in cleaned:
+        _add(cleaned[cleaned.find("{"):cleaned.rfind("}") + 1])
+    if "[" in cleaned and "]" in cleaned:
+        _add(cleaned[cleaned.find("["):cleaned.rfind("]") + 1])
+    for cand in candidates:
+        ok, val = _try_parse_jsonish(cand)
+        if ok:
+            scenes = _scenes_from_payload(val)
+            if scenes:
+                return scenes
+    for cand in candidates:  # last resort: truncated reply
+        repaired = _close_truncated(cand)
+        if repaired != cand:
+            ok, val = _try_parse_jsonish(repaired)
+            if ok:
+                scenes = _scenes_from_payload(val)
+                if scenes:
+                    return scenes
+    return None
+
+
+def _scenes_complete_enough(scenes) -> bool:
+    """Caller-side sanity (mirrors the validator's core): 6-10 scene objects
+    each with title+narration. Prevents a salvaged-but-partial truncated
+    reply from short-circuiting the corrective retry."""
+    return (isinstance(scenes, list) and 6 <= len(scenes) <= 10
+            and all(isinstance(s, dict) and str(s.get("title") or "").strip()
+                    and str(s.get("narration") or "").strip() for s in scenes))
+
+
 def llm_draft_scenes(topic: str, language: str, version_type: str = "standard") -> dict:
     """Draft an 8-scene lesson script for a topic NOT in the approved database.
 
@@ -252,7 +392,7 @@ def llm_draft_scenes(topic: str, language: str, version_type: str = "standard") 
     st = llm_status()
     if not st["usable"]:
         return {"ok": False, "reason": st["reason"]}
-    length_note = {"short": "Keep narration concise (short lesson).",
+    length_note = {"short": "Keep narration concise (short lesson): at most 2 short sentences per scene.",
                    "long": "Narration may be fuller, add one deeper-dive scene."}.get(version_type, "")
     system = (
         "You are LabGuide AI's lesson-script writer for a university lab. Write a safety-first "
@@ -266,32 +406,38 @@ def llm_draft_scenes(topic: str, language: str, version_type: str = "standard") 
         "'follow your official lab SOP and instructor'); never invent model numbers, brands, prices, "
         "specifications, sensor readings or expected results - keep quantities generic ('a few "
         "minutes', 'until steady'); never present lab-specific rules as facts; write all text in the "
-        "requested language (roman-ur means Roman Urdu in Latin script). " + length_note)
+        "requested language (roman-ur means Roman Urdu in Latin script). "
+        "JSON HYGIENE (critical): the reply must be parseable JSON - double quotes only for keys and "
+        "strings, escape any double quote inside a string, never put a literal line break inside a "
+        "string value, no trailing commas, no markdown fences. " + length_note)
     user = f"Topic: {topic}\nLanguage: {language}\nVersion: {version_type}\nReturn only the JSON object."
     res = _llm_chat(system, user, timeout=180, temperature=0.3)
     if not res.get("ok"):
         return res
-    import json
-    import re as _re
-    text = res["text"].strip()
-    text = _re.sub(r"^```(?:json)?|```$", "", text, flags=_re.M).strip()
-    start, end = text.find("{"), text.rfind("}")
-    payload = None
-    if start >= 0 and end > start:
-        try:
-            payload = json.loads(text[start:end + 1])
-        except Exception:
-            payload = None
-    if payload is None and text.startswith("["):
-        try:
-            payload = {"scenes": json.loads(text)}
-        except Exception:
-            payload = None
-    scenes = payload.get("scenes") if isinstance(payload, dict) else None
-    if not isinstance(scenes, list) or not scenes:
-        return {"ok": False, "reason": "LLM returned malformed lesson JSON (no scenes array)",
+    scenes = _extract_scenes(res.get("text") or "")
+    if _scenes_complete_enough(scenes):
+        return {"ok": True, "scenes": scenes, "model": res.get("model")}
+    # Live-observed failure: the provider answered but the reply was not
+    # parseable/complete JSON. One corrective retry (stricter + shorter)
+    # usually fixes slider-layer formatting slips without user involvement.
+    retry_system = (system + " IMPORTANT: your previous reply could not be parsed as JSON. Reply with "
+                    'ONLY the JSON object {"scenes":[...]} - no markdown fences, no commentary before '
+                    "or after. Double-quoted keys/strings only, escape inner double quotes, no literal "
+                    "line breaks inside string values, no trailing commas, and keep every narration to "
+                    "at most 3 short sentences.")
+    res2 = _llm_chat(retry_system, user, timeout=180, temperature=0.1)
+    if not res2.get("ok"):
+        return {"ok": False,
+                "reason": f"LLM returned malformed lesson JSON and the automatic retry failed: {res2.get('reason')}",
                 "model": res.get("model")}
-    return {"ok": True, "scenes": scenes, "model": res.get("model")}
+    scenes = _extract_scenes(res2.get("text") or "")
+    if _scenes_complete_enough(scenes):
+        return {"ok": True, "scenes": scenes, "model": res2.get("model")}
+    snippet = re.sub(r"\s+", " ", res2.get("text") or "").strip()[:200]
+    reason = "LLM returned malformed lesson JSON (no complete scenes array) even after an automatic retry"
+    if snippet:
+        reason += f"; model reply starts: {snippet!r}"
+    return {"ok": False, "reason": reason, "model": res2.get("model")}
 
 
 # ---------------------------------------------------------------- TTS

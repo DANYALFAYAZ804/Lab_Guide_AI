@@ -1,6 +1,6 @@
 # 13 — LLM Keys + Any-Topic Video Generation
 
-Status: **implemented and test-verified** (19 tests: `tests/test_llm_topics.py`).
+Status: **implemented and test-verified** (23 tests: `tests/test_llm_topics.py`).
 Live-verified in the sandbox for DB-delegation and honest failure paths; a
 real LLM endpoint call requires your network + key (steps below).
 
@@ -87,6 +87,18 @@ lessons remain the only "official" records.
   and retry — that is provider capacity, not your configuration. 429
   (quota) follows the same fallback chain; 401/403 never do (a bad key
   fails on every model, so it is surfaced immediately).
+- **"LLM returned malformed lesson JSON"** (observed live with Gemini after
+  the 404/503 chain worked): the provider *answered* — the reply just was
+  not parseable as the strict JSON the first parser demanded (markdown
+  fences/prose around the JSON, literal line breaks inside strings,
+  trailing commas, single-quoted JSON, or output truncated mid-scene).
+  `_extract_scenes` now tolerates all of these (balanced extraction →
+  tolerant parse → Python-literal fallback → truncated-reply repair), the
+  prompt carries explicit JSON-hygiene rules, and `llm_draft_scenes` makes
+  **one automatic corrective retry** (stricter + shorter) before failing.
+  A persistent failure message includes the reply's opening text — share
+  that exact message. The endpoint also no longer appends `.env`
+  instructions to non-configuration errors.
 - **401/403**: key rejected — re-copy `LLM_API_KEY` (no spaces/quotes).
 - **"LLM provider unavailable … TLS/ConnectError"**: network/proxy cannot
   reach the provider host from the server machine.
