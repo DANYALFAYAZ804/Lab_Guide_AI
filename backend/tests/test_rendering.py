@@ -147,3 +147,16 @@ def test_playback_endpoints_require_auth_or_signed_token(client, token, tmp_path
             db.query(VideoStatusHistory).filter(VideoStatusHistory.video_id == v.id).delete()
             db.delete(v); db.commit()
         db.close()
+
+
+def test_try_render_lesson_never_raises(monkeypatch):
+    """Live-observed on Windows: a renderer-environment failure escaping
+    try_render_lesson turned generation into HTTP 500. The wrapper must
+    degrade to {ok: False, reason: 'renderer error ...'} instead."""
+    def boom(*a, **k):
+        raise RuntimeError("ffmpeg binary exploded")
+    monkeypatch.setattr(providers, "render_status", boom)
+    monkeypatch.setattr(rendering.traceback, "print_exc", lambda: None)
+    res = rendering.try_render_lesson(SCENES, "en")
+    assert res["ok"] is False
+    assert "renderer error" in res["reason"] and "ffmpeg binary exploded" in res["reason"]

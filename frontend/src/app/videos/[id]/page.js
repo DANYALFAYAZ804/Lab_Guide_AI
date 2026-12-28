@@ -57,6 +57,7 @@ export default function VideoDetail({ params }) {
           (<code>ENABLE_EDGE_TTS=1</code>, see Admin → Provider status and docs/11–12) — the system does not pretend
           otherwise. Use <strong>Listen to narration</strong> below for now; once an admin enables rendering,
           generating this topic again <strong>automatically upgrades this same lesson to MP4</strong>.
+          {d.render_reason && (<> Renderer unavailable reason: <strong>{d.render_reason}</strong></>)}
         </div>)}
       {d.kind === "video" && (
         <div style={{ marginTop: 16 }}>

@@ -576,3 +576,29 @@ def test_resolve_equipment_word_boundaries():
         assert [e.code for e in got2] == ["EQ-PHY-021"]
     finally:
         db.close()
+
+
+def test_renderer_exception_degrades_to_script_only_creation(monkeypatch):
+    """Live-observed HTTP 500: a renderer crash during generation must
+    degrade to an honest script_only lesson (reason preserved and
+    exposed via video_out.render_reason), never fail the request."""
+    def exploding_render(scenes, language, components=None):
+        raise RuntimeError("kaboom renderer")
+    monkeypatch.setattr(services, "try_render_lesson", exploding_render)
+    db = SessionLocal()
+    stub_id = None
+    try:
+        r1 = create_topic_video(db, None, "Crashproof zorpcaster", "en", llm_fn=_fake_llm_ok)
+        assert r1["decision"] == "created" and r1["source"] == "llm_draft"
+        assert r1["video"]["kind"] == "script_only"
+        assert "render unavailable" in r1["video"]["provider"]
+        assert "kaboom renderer" in (r1["video"].get("render_reason") or "")
+        stub_id = db.query(Video).filter(Video.id == r1["video"]["id"]).first().equipment_id
+        # upgrade path: a still-exploding renderer keeps serving the script
+        r2 = create_topic_video(db, None, "Crashproof zorpcaster", "en", llm_fn=_fake_llm_ok)
+        assert r2["decision"] == "serve" and r2["video"]["kind"] == "script_only"
+        assert not r2.get("upgraded")
+    finally:
+        if stub_id:
+            _cleanup_videos(db, stub_id, delete_equipment=True)
+        db.close()
