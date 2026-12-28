@@ -288,3 +288,80 @@ def test_llm_404_lists_available_models(monkeypatch):
     res = providers._llm_chat("s", "u")
     assert res["ok"] is False
     assert "gemini-3-flash-preview" in res["reason"]  # user sees valid ids to pin
+
+
+def test_llm_ranking_prefers_stable_over_preview(monkeypatch):
+    ranked = providers._ranked_models(
+        ["gemini-3-flash-preview", "gemini-3-flash-lite", "text-embedding-004", "gemini-3-flash"])
+    assert ranked == ["gemini-3-flash-lite", "gemini-3-flash", "gemini-3-flash-preview"]
+
+
+def test_llm_503_falls_back_to_next_model(monkeypatch):
+    """Live-observed: Gemini returns HTTP 503 for overloaded models. The
+    lesson must not fail - retry the model once, then move to the next."""
+    _llm_env(monkeypatch, "gemini-3-flash-preview")
+    monkeypatch.setattr(providers, "_sleep", lambda s: None)
+    seen = []
+    def _post(url, headers=None, json=None, timeout=None):
+        seen.append(json["model"])
+        if json["model"] == "gemini-3-flash-preview":
+            return _resp(503, {"error": "model overloaded"})
+        return _resp(200, {"choices": [{"message": {"content": "hello"}}]})
+    monkeypatch.setattr(providers.httpx, "post", _post)
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: _resp(
+        200, {"data": [{"id": "gemini-2.5-flash-lite"}, {"id": "gemini-3-flash-preview"}]},
+        url="https://generativelanguage.googleapis.com/v1beta/openai/models"))
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is True and res["text"] == "hello"
+    assert res["model"] == "gemini-2.5-flash-lite"
+    assert "auto-resolved" in res.get("note", "")
+    assert seen == ["gemini-3-flash-preview", "gemini-3-flash-preview", "gemini-2.5-flash-lite"]
+
+
+def test_llm_503_transient_same_model_recovers(monkeypatch):
+    _llm_env(monkeypatch, "auto")
+    monkeypatch.setattr(providers, "_sleep", lambda s: None)
+    calls = {"n": 0}
+    def _post(url, headers=None, json=None, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _resp(503, {"error": "blip"})
+        return _resp(200, {"choices": [{"message": {"content": "OK"}}]})
+    monkeypatch.setattr(providers.httpx, "post", _post)
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: _resp(
+        200, {"data": [{"id": "gemini-2.5-flash-lite"}]},
+        url="https://generativelanguage.googleapis.com/v1beta/openai/models"))
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is True and res["model"] == "gemini-2.5-flash-lite"
+    assert calls["n"] == 2 and not res.get("note")
+
+
+def test_llm_503_all_models_fail_lists_tried(monkeypatch):
+    _llm_env(monkeypatch, "gemini-2.5-flash")
+    monkeypatch.setattr(providers, "_sleep", lambda s: None)
+    monkeypatch.setattr(providers.httpx, "post", lambda *a, **k: _resp(503, {"error": "down"}))
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: _resp(
+        200, {"data": [{"id": "gemini-3-flash-preview"}, {"id": "gemini-2.5-flash-lite"}]},
+        url="https://generativelanguage.googleapis.com/v1beta/openai/models"))
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is False
+    assert "503" in res["reason"] and "overloaded" in res["reason"]
+    assert "Tried models" in res["reason"]
+    for m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview"):
+        assert m in res["reason"]
+
+
+def test_llm_401_does_not_fall_back(monkeypatch):
+    """A rejected key fails on every model - surface it immediately, no chain."""
+    _llm_env(monkeypatch, "gemini-2.5-flash")
+    calls = {"n": 0}
+    def _post(url, headers=None, json=None, timeout=None):
+        calls["n"] += 1
+        return _resp(401, {"error": "bad key"})
+    monkeypatch.setattr(providers.httpx, "post", _post)
+    monkeypatch.setattr(providers.httpx, "get", lambda *a, **k: _resp(
+        200, {"data": [{"id": "gemini-2.5-flash-lite"}]},
+        url="https://generativelanguage.googleapis.com/v1beta/openai/models"))
+    res = providers._llm_chat("s", "u")
+    assert res["ok"] is False and calls["n"] == 1
+    assert "API key rejected" in res["reason"]
