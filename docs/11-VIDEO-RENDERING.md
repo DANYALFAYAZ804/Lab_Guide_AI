@@ -12,11 +12,25 @@ as a narrated lesson.
    safety hash) — same rules as script delivery (docs/03). The 8-segment
    storyboard is built and safety-validated *before* any rendering.
 2. **Designed slides (Pillow, 1280×720).** One 16:9 slide per scene:
-   header band (amber for the safety scene), title, component diagram
-   boxes on the overview scene, on-screen teaching points, amber safety
-   callout box, footer. Urdu (Arabic script) text is reshaped/bidi-ordered
-   when `arabic-reshaper` + `python-bidi` are installed; otherwise text is
-   drawn as-is (documented limitation).
+   header band (amber for the safety scene), title + on-screen teaching
+   points in the left column, component name boxes on the overview scene,
+   amber safety callout box, footer with scene progress bar. Urdu
+   (Arabic script) text is reshaped/bidi-ordered when `arabic-reshaper` +
+   `python-bidi` are installed; otherwise text is drawn as-is (documented
+   limitation). On Windows the slide fonts use Arial/Segoe UI when present
+   (Linux hosts use DejaVu/Liberation).
+   **Apparatus visuals (right panel, every slide).** Each slide draws a
+   labelled textbook-style schematic of the scene's apparatus in a panel
+   on the right — selected by keywords from the scene title/visual/text
+   (`rendering._visual_kind`): Boyle's law apparatus (trapped-air column,
+   mercury levels/reservoir, L and h arrows), a P vs 1/V graph for Boyle
+   principle/results scenes (unnumbered ticks — no invented data), PPE
+   (glasses/lab coat/gloves) on safety scenes, and microscope, centrifuge,
+   spectrophotometer, autoclave, pH meter, thermometer, burner/heating,
+   pressure gauge, glassware, or a generic bench setup otherwise. These
+   are honest **drawn schematics** (captioned "(schematic)"), selected
+   from the prompt/topic text — never photographs of a specific institute
+   apparatus. A drawing failure never fails the render (guarded call).
 3. **Per-scene neural narration (TTS).** Each scene's narration is
    synthesized separately (`providers.synthesize_tts`, Edge neural voices:
    `ur-PK-AsadNeural` for Urdu, `en-US-ChristopherNeural` for English;

@@ -160,3 +160,115 @@ def test_try_render_lesson_never_raises(monkeypatch):
     res = rendering.try_render_lesson(SCENES, "en")
     assert res["ok"] is False
     assert "renderer error" in res["reason"] and "ffmpeg binary exploded" in res["reason"]
+
+
+def _vscene(title="", visual="", narration="", on_screen=""):
+    return {"scene": 3, "_total_scenes": 8, "title": title, "duration": "40 sec",
+            "visual": visual, "narration": narration, "on_screen_text": on_screen,
+            "safety_callout": "Follow your SOP and wear PPE."}
+
+
+# One representative scene per drawn-visual kind (see rendering._draw_visual).
+_VISUAL_SCENES = {
+    "ppe": _vscene(title="Safety First", visual="Boyle's law apparatus on the bench"),
+    "boyle": _vscene(title="Equipment Overview",
+                     visual="Boyle's law apparatus: trapped air column and mercury reservoir"),
+    "boylegraph": _vscene(title="Working Principle",
+                          visual="Boyle's law: P1V1 = P2V2. The graph of P against 1/V is a straight line."),
+    "microscope": _vscene(title="Equipment Overview",
+                          visual="Optical microscope: eyepiece, objective lens and stage"),
+    "centrifuge": _vscene(title="Equipment Overview",
+                          visual="Laboratory centrifuge with rotor and tubes"),
+    "spectrophotometer": _vscene(title="Equipment Overview",
+                                 visual="Spectrophotometer: cuvette absorbance reading"),
+    "autoclave": _vscene(title="Equipment Overview",
+                         visual="Autoclave sterilising with steam under pressure"),
+    "phmeter": _vscene(title="Equipment Overview",
+                       visual="pH meter glass electrode dipping into the sample"),
+    "thermometer": _vscene(title="Equipment Overview",
+                           visual="Thermometer measuring the temperature of the liquid"),
+    "burner": _vscene(title="Heating Setup",
+                     visual="Bunsen burner flame heating a flask on a tripod"),
+    "gauge": _vscene(title="Equipment Overview",
+                     visual="Pressure gauge connected to the vessel"),
+    "glassware": _vscene(title="Equipment Overview",
+                         visual="Erlenmeyer flask, beaker and solution"),
+    "generic": _vscene(title="Equipment Overview",
+                       visual="Electric motor with copper coil on the bench"),
+}
+
+
+def test_visual_kind_classification():
+    """Scene text must select the matching apparatus schematic; safety
+    scenes always win PPE, Boyle principle scenes get the P vs 1/V graph
+    instead of repeating the apparatus drawing."""
+    cases = [
+        (_vscene(title="Safety First", visual="Boyle's law apparatus"), None, "ppe"),
+        (_vscene(title="safety first - PPE"), None, "ppe"),
+        (_vscene(title="Equipment Overview",
+                 visual="Boyle's law apparatus: trapped air column"), None, "boyle"),
+        (_vscene(title="Experiment Walkthrough",
+                 narration="Raise the reservoir slowly; the trapped air changes isothermally."), None, "boyle"),
+        (_vscene(title="Working Principle",
+                 visual="Boyle's law: P1V1 = P2V2. Graph of P against 1/V is a straight line."), None, "boylegraph"),
+        # explicit P1V1 = P2V2 statement triggers the graph even unnamed
+        (_vscene(title="Working Principle",
+                 visual="For a fixed mass of gas at constant temperature, P1V1 = P2V2. "
+                        "Graph of P against 1/V is a straight line."), None, "boylegraph"),
+        (_vscene(title="Working Principle",
+                 narration="Boyle's law requires slow isothermal changes of the trapped air."), None, "boylegraph"),
+        (_vscene(title="Summary",
+                 narration="Boyle's law was verified: P x V stayed constant across all pairs."), None, "boylegraph"),
+        (_vscene(visual="Optical microscope with eyepiece and objective lens"), None, "microscope"),
+        (_vscene(visual="Laboratory centrifuge, rotor and tubes"), None, "centrifuge"),
+        (_vscene(visual="Front view of the unit"), [{"name": "Centrifuge rotor"}], "centrifuge"),
+        (_vscene(visual="UV-Vis spectrophotometer, cuvette and absorbance"), None, "spectrophotometer"),
+        (_vscene(visual="Autoclave chamber with steam"), None, "autoclave"),
+        (_vscene(visual="pH meter electrode in the sample solution"), None, "phmeter"),
+        (_vscene(visual="Thermometer in the liquid"), None, "thermometer"),
+        (_vscene(visual="Bunsen burner flame under the flask"), None, "burner"),
+        (_vscene(visual="Pressure gauge on the vessel"), None, "gauge"),
+        (_vscene(visual="Erlenmeyer flask and beaker of solution"), None, "glassware"),
+        (_vscene(visual="Electric motor with copper coil"), None, "generic"),
+    ]
+    for scene, components, expected in cases:
+        got = rendering._visual_kind(scene, components)
+        assert got == expected, f"{scene} -> {got} != {expected}"
+
+
+@pytest.mark.skipif(rendering.Image is None, reason="Pillow not installed (requirements-optional.txt)")
+def test_draw_visual_every_kind_renders():
+    """Every schematic branch must draw without raising (render_slide guards
+    the call, so a broken branch would otherwise silently blank the panel)
+    and must actually paint a labelled drawing, not an empty panel."""
+    from PIL import Image, ImageDraw
+    for expected_kind, scene in _VISUAL_SCENES.items():
+        img = Image.new("RGB", (640, 480), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        kind = rendering._draw_visual(draw, scene, None, (16, 16, 624, 464),
+                                      rendering._font, 0.47)
+        assert kind == expected_kind, (expected_kind, kind)
+        crop = img.crop((24, 24, 616, 440)).convert("RGB")
+        colors = crop.getcolors(maxcolors=1 << 24) or []
+        assert len(colors) > 40, f"{expected_kind}: panel looks blank ({len(colors)} colours)"
+
+
+@pytest.mark.skipif(rendering.Image is None, reason="Pillow not installed (requirements-optional.txt)")
+def test_render_slide_includes_apparatus_visual(tmp_path):
+    """A generated lesson slide carries the apparatus schematic in the
+    right-hand panel (prompt/topic-driven visuals), not just text."""
+    from PIL import Image
+    scene = dict(_VISUAL_SCENES["boyle"])
+    scene["scene"] = 3
+    out = tmp_path / "boyle-slide.png"
+    res = rendering.render_slide(
+        scene, str(out),
+        components=[{"name": "Closed glass tube"}, {"name": "Pressure adjuster"}])
+    assert res["ok"], res
+    assert out.stat().st_size > 10_000
+    img = Image.open(out).convert("RGB")
+    assert img.size == (1280, 720)
+    # panel occupies the right column; it must contain the drawn apparatus
+    panel = img.crop((760, 130, 1220, 520))
+    colors = panel.getcolors(maxcolors=1 << 24) or []
+    assert len(colors) > 40, f"visual panel looks blank ({len(colors)} colours)"
