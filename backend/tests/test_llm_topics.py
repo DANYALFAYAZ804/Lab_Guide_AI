@@ -433,3 +433,146 @@ def test_topic_endpoint_malformed_reason_has_no_env_suffix(client, token, monkey
     detail = r.json()["detail"]
     assert "malformed" in detail
     assert "backend/.env" not in detail and "LLM_API_KEY" not in detail
+
+
+def test_boyles_law_seed_backfill_on_existing_db():
+    """Existing databases (users already seeded) gain Boyle's Law on the
+    next startup seed() call - and only once (idempotent)."""
+    from app.models import (ContentVersion, EquipmentAlias, EquipmentComponent,
+                            Experiment, ExperimentEquipment, ExperimentStep,
+                            PpeRequirement, SafetyInfo)
+    from app.seed import seed as seed_fn
+    db = SessionLocal()
+    try:
+        eq = db.query(Equipment).filter(Equipment.code == "EQ-PHY-021").first()
+        exp = db.query(Experiment).filter(Experiment.code == "EXP-PHY-021").first()
+        assert eq is not None and eq.status == "published" and exp is not None
+        assert not db.query(Video).filter(Video.equipment_id == eq.id).all()
+        # simulate a pre-Boyle database: remove the records in FK order
+        db.query(ExperimentEquipment).filter(ExperimentEquipment.experiment_id == exp.id).delete()
+        db.query(ExperimentStep).filter(ExperimentStep.experiment_id == exp.id).delete()
+        db.query(ContentVersion).filter(ContentVersion.entity_id == exp.id).delete()
+        db.delete(exp)
+        db.query(ContentVersion).filter(ContentVersion.entity_id == eq.id).delete()
+        for m in (EquipmentAlias, EquipmentComponent, PpeRequirement, SafetyInfo):
+            db.query(m).filter(m.equipment_id == eq.id).delete()
+        db.delete(eq)
+        db.commit()
+        assert not db.query(Equipment).filter(Equipment.code == "EQ-PHY-021").first()
+        assert seed_fn(db) == "already seeded"  # existing-DB branch backfills
+        eq2 = db.query(Equipment).filter(Equipment.code == "EQ-PHY-021").first()
+        exp2 = db.query(Experiment).filter(Experiment.code == "EXP-PHY-021").first()
+        assert eq2 is not None and exp2 is not None
+        assert db.query(ExperimentEquipment).filter(
+            ExperimentEquipment.experiment_id == exp2.id,
+            ExperimentEquipment.equipment_id == eq2.id).count() == 1
+        seed_fn(db)  # second startup: still exactly one record
+        assert db.query(Equipment).filter(Equipment.code == "EQ-PHY-021").count() == 1
+    finally:
+        db.close()
+
+
+def test_boyles_law_topic_delegates_to_exact_experiment(monkeypatch):
+    """The user's exact lab-manual topic now resolves to the approved
+    Boyle's Law record - the LLM draft path must NOT be used."""
+    monkeypatch.setattr(services, "try_render_lesson", _no_render)
+    def boom(*a):
+        raise AssertionError("LLM must not be called for Boyle's Law (approved catalogue)")
+    db = SessionLocal()
+    created_vid = None
+    try:
+        res = create_topic_video(
+            db, None,
+            "To demonstrate Boyle's Law (Isothermic Expansion) Equipment: BOYLE'S LAW Apparatus",
+            "ur", llm_fn=boom)
+        assert res["source"] == "approved_db", res
+        assert res["matched_equipment"]["code"] == "EQ-PHY-021"
+        assert res["decision"] in ("created", "serve")
+        if res["decision"] == "created":
+            created_vid = res["video"]["id"]
+            assert res["video"]["experiment_code"] == "EXP-PHY-021"  # exact experiment linked
+            scenes_text = " ".join(s["narration"] for s in res["scenes"])
+            assert "Boyle" in scenes_text  # approved experiment content, not generic draft
+    finally:
+        if created_vid:
+            v = db.query(Video).filter(Video.id == created_vid).first()
+            if v:
+                db.query(VideoSubtitle).filter(VideoSubtitle.video_id == v.id).delete()
+                db.query(VideoStatusHistory).filter(VideoStatusHistory.video_id == v.id).delete()
+                sid = v.script_id
+                db.delete(v)
+                if sid:
+                    db.query(VideoScript).filter(VideoScript.id == sid).delete()
+                db.commit()
+        db.close()
+
+
+def test_script_only_lesson_upgrades_to_mp4_when_renderer_ready(monkeypatch):
+    """A lesson first generated as script_only (renderer unavailable) must
+    upgrade IN PLACE to MP4 when the same topic is requested after the
+    renderer becomes ready - not serve the written script forever."""
+    monkeypatch.setattr(services, "try_render_lesson", _no_render)
+    db = SessionLocal()
+    stub_id = None
+    try:
+        r1 = create_topic_video(db, None, "Upgradable zorpcaster", "en", llm_fn=_fake_llm_ok)
+        assert r1["decision"] == "created" and r1["video"]["kind"] == "script_only"
+        assert r1["source"] == "llm_draft"  # unique topic: no catalogue token matches
+        stub_id = db.query(Video).filter(Video.id == r1["video"]["id"]).first().equipment_id
+
+        def ok_render(scenes, language, components=None):
+            return {"ok": True, "path": "videos/fake-upgrade/lesson.mp4",
+                    "provider": "docs11-fake-render", "duration_seconds": 42,
+                    "vtt": "WEBVTT\n\n00:00.000 --> 00:01.000\nHello"}
+        monkeypatch.setattr(services, "try_render_lesson", ok_render)
+
+        def boom(*a):
+            raise AssertionError("duplicate must be served, LLM not called again")
+        r2 = create_topic_video(db, None, "Upgradable zorpcaster", "en", llm_fn=boom)
+        assert r2["decision"] == "serve" and r2.get("duplicate_prevented") is True
+        assert r2.get("upgraded") is True
+        assert r2["video"]["kind"] == "video" and r2["video"]["has_file"] is True
+        assert r2["video"]["duration_seconds"] == 42
+        assert r2["video"]["provider"].startswith("llm-draft:fake-llm-1")
+        assert "render unavailable" not in r2["video"]["provider"]
+        sub = db.query(VideoSubtitle).filter(VideoSubtitle.video_id == r1["video"]["id"]).first()
+        assert sub is not None and "Hello" in sub.vtt_content  # timed VTT replaced
+    finally:
+        if stub_id:
+            _cleanup_videos(db, stub_id, delete_equipment=True)
+        db.close()
+
+
+def test_llm_draft_prompt_enforces_urdu_script(monkeypatch):
+    """Urdu requests must demand Urdu SCRIPT (not Roman) in every field;
+    Roman Urdu requests the converse (live-observed mix-ups)."""
+    import json as _json
+    _llm_env(monkeypatch, "fake-model")
+    captured = {}
+    def fake_chat(system, user, timeout=60, temperature=0.2):
+        captured["system"] = system
+        return {"ok": True, "text": _json.dumps({"scenes": _fake_scenes()}), "model": "m"}
+    monkeypatch.setattr(providers, "_llm_chat", fake_chat)
+    res = providers.llm_draft_scenes("Boyle's law apparatus", "ur", "short")
+    assert res["ok"] is True
+    assert "Urdu script only" in captured["system"]
+    assert "Safety First" in captured["system"]  # title exception for validator
+    res2 = providers.llm_draft_scenes("Boyle's law apparatus", "roman-ur", "standard")
+    assert res2["ok"] is True
+    assert "Roman Urdu (Latin script) only" in captured["system"]
+
+
+def test_resolve_equipment_word_boundaries():
+    """Regression: substring token scoring matched 'the' inside the
+    'isothermic expansion' alias, so unrelated questions resolved to
+    Boyle's Law Apparatus. Whole-word matching must not."""
+    from app.services import resolve_equipment
+    db = SessionLocal()
+    try:
+        assert resolve_equipment(db, "Explain the quantum flux hyperdrive analyser") == []
+        got = resolve_equipment(db, "Tell me about the centrifuge")
+        assert [e.code for e in got] == ["EQ-PHY-003"]
+        got2 = resolve_equipment(db, "Tell me about Boyle's law apparatus")
+        assert [e.code for e in got2] == ["EQ-PHY-021"]
+    finally:
+        db.close()

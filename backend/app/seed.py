@@ -1,4 +1,4 @@
-"""Seed demo institution: 1 department, 2 labs, 5 equipment, 4 experiments, demo users,
+"""Seed demo institution: 1 department, 2 labs, 6 equipment, 5 experiments, demo users,
 and 2 pre-existing library videos (one exact Active match, one English-only similar) so the
 duplicate-prevention and similar-offer flows are demonstrable out of the box."""
 import uuid
@@ -23,8 +23,130 @@ def _user(db, email, name, roles, **kw):
     return u
 
 
+def _add_boyles_law(db, dept, lab):
+    """Boyle's Law apparatus + verifying experiment (standard textbook
+    method, deliberately generic: no model specs, limits or readings are
+    invented - the exact steps/limits for the apparatus fitted in a given
+    laboratory remain that lab's SOP, and content staff should adapt this
+    seeded record to it). Idempotent: safe to call on every startup so
+    existing databases gain the record on upgrade; returns the equipment."""
+    eq = db.query(Equipment).filter(Equipment.code == "EQ-PHY-021").first()
+    if eq is None:
+        eq = Equipment(code="EQ-PHY-021", name_en="Boyle's Law Apparatus",
+                       name_ur="بوائل کے قانون کا اپریٹس", department_id=dept.id,
+                       laboratory_id=lab.id, category="Gas Laws",
+                       description="Traps a fixed mass of air in a closed tube so its pressure can be "
+                                   "changed gradually and its volume measured at constant temperature, "
+                                   "to test Boyle's law (isothermic expansion).",
+                       working_principle="For a fixed mass of gas at constant temperature, pressure is "
+                                         "inversely proportional to volume: P1V1 = P2V2. Compressing the "
+                                         "trapped air to a smaller volume raises its pressure in the "
+                                         "same ratio.",
+                       specifications={},  # deliberately missing: disclose, never invent (cf. spectrophotometer)
+                       safety_level="medium", status="published", current_version=1)
+        db.add(eq); db.flush()
+        for alias, lang in [("boyle's law apparatus", "en"), ("boyle law apparatus", "en"),
+                            ("boyle's law", "en"), ("isothermic expansion", "en"),
+                            ("boyle ka apparatus", "roman-ur")]:
+            db.add(EquipmentAlias(equipment_id=eq.id, alias=alias, language=lang))
+        for i, (n, f, w) in enumerate([
+                ("Closed glass tube", "Traps a fixed length (mass) of air at one end.",
+                 "The trapped air is the fixed mass Boyle's law requires."),
+                ("Pressure adjuster", "Raising/lowering the reservoir (or turning the adjuster fitted "
+                                      "on your apparatus) changes the pressure on the trapped air.",
+                 "Changing pressure changes the trapped column length, i.e. its volume."),
+                ("Scale", "Reads the length of the trapped air column, proportional to its volume.",
+                 "Length at constant bore is the volume measure used in P x V = constant."),
+                ("Clamp stand", "Holds the tube vertical and steady.", "Level differences must be read "
+                                                                      "with the tube steady and vertical.")]):
+            db.add(EquipmentComponent(equipment_id=eq.id, name=n, function=f, why_it_matters=w, sort_order=i))
+        for p in ["Lab coat", "Safety glasses"]:
+            db.add(PpeRequirement(equipment_id=eq.id, item=p))
+        db.add(SafetyInfo(equipment_id=eq.id,
+                          hazards="Glass can break if pressure is changed too fast or beyond the SOP "
+                                  "limit; the trapped-air system must be handled gently and kept vertical.",
+                          emergency_notes="Stop adjusting the apparatus, move clear of broken glass, "
+                                          "and notify lab staff; collect fragments with a brush, never bare hands.",
+                          supervision_required=False))
+        db.flush(); db.expire(eq)
+        db.add(ContentVersion(entity_type="equipment", entity_id=eq.id, version=1,
+                              safety_hash=equipment_safety_hash(eq), snapshot={"code": "EQ-PHY-021"}))
+        db.flush()
+    exp = db.query(Experiment).filter(Experiment.code == "EXP-PHY-021").first()
+    if exp is None:
+        exp = Experiment(code="EXP-PHY-021", name="Verifying Boyle's law (isothermic expansion)",
+                         laboratory_id=lab.id, department_id=dept.id,
+                         objective="To demonstrate Boyle's law with the Boyle's law apparatus: for a "
+                                   "fixed mass of air at constant temperature, pressure varies inversely "
+                                   "with volume.",
+                         materials=["Boyle's law apparatus", "Clamp stand", "Record sheet"],
+                         expected_results="P x V stays approximately constant (within experimental error) "
+                                          "and the P against 1/V graph is a straight line.",
+                         calculations="For each observation calculate P x L (L = trapped column length, "
+                                      "proportional to V). Boyle's law: P1V1 = P2V2 = constant at fixed "
+                                      "mass and temperature. Convert the apparatus reading to pressure "
+                                      "exactly as directed in your lab SOP.",
+                         formulas=[{"formula": "P1V1 = P2V2",
+                                    "note": "fixed mass of gas, constant temperature"}],
+                         common_mistakes=[
+                             {"mistake": "Compressing too quickly",
+                              "cause": "Rapid compression warms the gas, breaking the constant-temperature condition",
+                              "prevention": "Change pressure slowly and wait for readings to settle."},
+                             {"mistake": "Reading before settling",
+                              "cause": "Column length still changing after adjustment",
+                              "prevention": "Wait until the trapped length and temperature are steady."},
+                             {"mistake": "Exceeding the SOP pressure limit",
+                              "cause": "Over-compression stresses the glass/reservoir",
+                              "prevention": "Use small steps and stay within your SOP limits."}],
+                         estimated_duration_minutes=45,
+                         safety_notes="Instructor supervision required; follow your official lab SOP for "
+                                      "the exact apparatus fitted in your laboratory.",
+                         status="published", current_version=1)
+        db.add(exp); db.flush()
+        for i, (t, d, w, s) in enumerate([
+                ("Set up and check the apparatus",
+                 "Clamp the tube vertical. Confirm the trapped-air column and the pressure adjuster "
+                 "move freely, and confirm with your instructor the pressure limits your SOP allows.",
+                 "A steady level and a leak-free trapped mass are needed before any readings.",
+                 "Wear safety glasses and lab coat; do not start if any glass is cracked - tell lab staff."),
+                ("Record the initial length and pressure",
+                 "Let the temperature settle. Record the length of the trapped air column and the "
+                 "pressure shown by your apparatus, exactly as your SOP defines it.",
+                 "This is the reference (P1, V1) state; at constant bore, volume is proportional to length.",
+                 "Do not hold/warm the tube with your hands while readings settle."),
+                ("Change the pressure gradually",
+                 "Adjust the reservoir/adjuster in small steps to compress the air slowly. After each "
+                 "change, wait until the column length and temperature are steady.",
+                 "Slow changes keep temperature constant (isothermic), which Boyle's law requires.",
+                 "Never exceed the pressure limit in your SOP; stop and notify staff if anything moves suddenly."),
+                ("Record several (P, V) pairs",
+                 "For at least 4-5 different pressures, record the trapped length L and the "
+                 "corresponding pressure P in a table.",
+                 "Several pairs test the inverse relationship, not a single coincidence.",
+                 "If glass cracks or leaks, stop, move away and notify lab staff."),
+                ("Test P x V = constant",
+                 "Calculate P x L for every row - it should stay approximately constant. Plot P "
+                 "against 1/L and check for a straight line through (near) the origin.",
+                 "Constant P x V and a straight P vs 1/V line are the graphical test of Boyle's law.",
+                 "Record your actual readings only; never adjust values to fit the expected law.")], 1):
+            db.add(ExperimentStep(experiment_id=exp.id, sort_order=i, title=t, detail=d, why=w, safety_note=s))
+        db.add(ExperimentEquipment(experiment_id=exp.id, equipment_id=eq.id, role="required"))
+        db.flush(); db.expire(exp)
+        db.add(ContentVersion(entity_type="experiment", entity_id=exp.id, version=1,
+                              safety_hash=experiment_safety_hash(exp), snapshot={"code": "EXP-PHY-021"}))
+        db.flush()
+    return eq
+
+
 def seed(db):
     if db.query(User).count():
+        # Existing database (upgrade path): backfill records added after the
+        # first seed - currently Boyle's Law (EQ-PHY-021/EXP-PHY-021) - then stop.
+        _dept = db.query(Department).filter(Department.code == "PHYS-CHEM").first()
+        _lab = db.query(Laboratory).filter(Laboratory.code == "LAB-PHYS").first()
+        if _dept is not None and _lab is not None:
+            _add_boyles_law(db, _dept, _lab)
+            db.commit()
         return "already seeded"
     for name, desc in [("student", "Learns with published catalogue"),
                        ("instructor", "Reviews and approves content"),
@@ -127,6 +249,8 @@ def seed(db):
          ("Display", "Shows the calibrated pH value.", "Calibration buffers must match the expected range.")],
         ["Safety glasses"], "Buffers are mostly harmless; broken glass electrode can cut.",
         "Rinse electrode with distilled water and notify lab staff if damaged.")
+    boyle = _add_boyles_law(db, dept, lab_p)
+    _ = boyle  # catalogue record; lessons are generated on demand (no seed video)
     db.flush()
 
     def exp(code, name, lab, objective, materials, steps, expected, calc, formulas, mistakes, mins, links, safety_notes=""):

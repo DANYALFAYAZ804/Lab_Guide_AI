@@ -394,6 +394,23 @@ def llm_draft_scenes(topic: str, language: str, version_type: str = "standard") 
         return {"ok": False, "reason": st["reason"]}
     length_note = {"short": "Keep narration concise (short lesson): at most 2 short sentences per scene.",
                    "long": "Narration may be fuller, add one deeper-dive scene."}.get(version_type, "")
+    # Script enforcement (live-observed: an Urdu request returned Roman Urdu
+    # narration with English visual/production fields). ALL fields, in the
+    # requested script; Scene 1 keeps the exact English words "Safety First"
+    # so the structural safety-first validation can recognise it.
+    lang_note = {
+        "ur": ("LANGUAGE/SCRIPT (critical): write ALL text fields (title, visual, narration, "
+               "on_screen_text, safety_callout, production_notes) in Urdu script only (Arabic/"
+               "Nastaliq characters) - never Roman Urdu, never Latin transliteration. Technical "
+               "names like Boyle's Law may stay in English. EXCEPTION: the Scene 1 title must "
+               "begin with the exact English words Safety First, followed by its Urdu rendering "
+               "in parentheses."),
+        "roman-ur": ("LANGUAGE/SCRIPT (critical): write ALL text fields (title, visual, narration, "
+                     "on_screen_text, safety_callout, production_notes) in Roman Urdu (Latin "
+                     "script) only - never Urdu script."),
+        "en": ("LANGUAGE (critical): write ALL text fields (title, visual, narration, "
+               "on_screen_text, safety_callout, production_notes) in English."),
+    }.get(language, "")
     system = (
         "You are LabGuide AI's lesson-script writer for a university lab. Write a safety-first "
         "educational lesson script about the given topic as strict JSON only - no markdown, no "
@@ -409,7 +426,7 @@ def llm_draft_scenes(topic: str, language: str, version_type: str = "standard") 
         "requested language (roman-ur means Roman Urdu in Latin script). "
         "JSON HYGIENE (critical): the reply must be parseable JSON - double quotes only for keys and "
         "strings, escape any double quote inside a string, never put a literal line break inside a "
-        "string value, no trailing commas, no markdown fences. " + length_note)
+        "string value, no trailing commas, no markdown fences. " + lang_note + " " + length_note)
     user = f"Topic: {topic}\nLanguage: {language}\nVersion: {version_type}\nReturn only the JSON object."
     res = _llm_chat(system, user, timeout=180, temperature=0.3)
     if not res.get("ok"):
