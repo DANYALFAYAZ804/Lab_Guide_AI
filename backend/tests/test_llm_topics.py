@@ -365,3 +365,71 @@ def test_llm_401_does_not_fall_back(monkeypatch):
     res = providers._llm_chat("s", "u")
     assert res["ok"] is False and calls["n"] == 1
     assert "API key rejected" in res["reason"]
+
+
+def test_extract_scenes_tolerant_variants():
+    """Live-observed: the LLM answered but not in parseable JSON. The
+    extractor must survive the formatting slips models actually make."""
+    import json as _json
+    scenes = _fake_scenes()
+    good = _json.dumps({"scenes": scenes}, ensure_ascii=False)
+    # markdown-fenced with prose before/after
+    fenced = f"Sure, here is the lesson!\n```json\n{good}\n```\nHope this helps."
+    assert providers._extract_scenes(fenced) == scenes
+    # bare array root
+    assert providers._extract_scenes(_json.dumps(scenes, ensure_ascii=False)) == scenes
+    # trailing comma before the closing bracket
+    assert providers._extract_scenes(good[:-2] + ",]}") == scenes
+    # literal line break inside a string value (invalid strict JSON):
+    # parses tolerantly; the newline is preserved in the value
+    broken = good.replace("bench scene", "bench\nscene", 1)
+    broken_scenes = providers._extract_scenes(broken)
+    assert broken_scenes is not None and len(broken_scenes) == 8
+    assert broken_scenes[0]["visual"] == "bench\nscene"
+    # single-quoted python-dict style reply
+    assert providers._extract_scenes(repr({"scenes": scenes})) == scenes
+    # truncated mid-string (output limit): complete scenes are salvaged
+    partial = ('{"scenes":[' + ",".join(_json.dumps(s, ensure_ascii=False) for s in scenes[:5])
+               + ',{"scene":6,"title":"Common Mistakes","narration":"Watch out')
+    salvaged = providers._extract_scenes(partial)
+    assert salvaged is not None and len(salvaged) == 6
+    assert salvaged[0]["title"] == "Safety First"
+    # plain prose with no JSON at all
+    assert providers._extract_scenes("Sorry, I cannot write that lesson.") is None
+
+
+def test_llm_draft_scenes_corrective_retry_succeeds(monkeypatch):
+    import json as _json
+    _llm_env(monkeypatch, "fake-model")
+    replies = iter([
+        {"ok": True, "text": "Here is your lesson: Boyle's law is about gases... (prose, no JSON)", "model": "m1"},
+        {"ok": True, "text": _json.dumps({"scenes": _fake_scenes()}), "model": "m2"},
+    ])
+    monkeypatch.setattr(providers, "_llm_chat", lambda *a, **k: next(replies))
+    res = providers.llm_draft_scenes("Boyle's law apparatus", "en", "short")
+    assert res["ok"] is True and len(res["scenes"]) == 8
+    assert res["model"] == "m2"  # second (corrected) reply used
+
+
+def test_llm_draft_scenes_malformed_twice_includes_snippet(monkeypatch):
+    _llm_env(monkeypatch, "fake-model")
+    monkeypatch.setattr(providers, "_llm_chat",
+                        lambda *a, **k: {"ok": True, "text": "SECONDREPLY prose still not json", "model": "m1"})
+    res = providers.llm_draft_scenes("Boyle's law apparatus", "ur", "short")
+    assert res["ok"] is False
+    assert "malformed" in res["reason"] and "SECONDREPLY" in res["reason"]
+
+
+def test_topic_endpoint_malformed_reason_has_no_env_suffix(client, token, monkeypatch):
+    """Configuration guidance must not be appended when the LLM actually
+    responded - it sends users off to fix a .env that is already fine."""
+    from app import main as main_module
+    monkeypatch.setattr(main_module, "create_topic_video",
+                        lambda *a, **k: {"decision": "llm_unavailable",
+                                         "reason": "LLM returned malformed lesson JSON (no scenes array)"})
+    r = client.post("/api/videos/topic", headers={"Authorization": f"Bearer {token}"},
+                    json={"topic": "Boyle's law apparatus", "language": "ur", "version_type": "short"})
+    assert r.status_code == 503
+    detail = r.json()["detail"]
+    assert "malformed" in detail
+    assert "backend/.env" not in detail and "LLM_API_KEY" not in detail

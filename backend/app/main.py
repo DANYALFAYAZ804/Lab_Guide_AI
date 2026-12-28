@@ -783,8 +783,16 @@ def video_topic(body: TopicIn, db: Session = Depends(get_db), user: User = Depen
         raise HTTPException(403, "Lesson generation is currently disabled by an administrator.")
     result = create_topic_video(db, user.id, body.topic, body.language, body.version_type)
     if result["decision"] == "llm_unavailable":
-        raise HTTPException(503, "Topic lessons need an LLM: " + (result.get("reason") or "not configured")
-                            + ". Set LLM_API_KEY, LLM_MODEL, LLM_ENABLED=1, LLM_VERIFIED=1 in backend/.env (see .env.example), then retry.")
+        reason = result.get("reason") or "not configured"
+        # The .env instructions are only relevant for configuration problems;
+        # for provider/malformed-JSON failures they mislead (observed live).
+        if any(k in reason for k in ("no LLM_API_KEY", "not set", "LLM_ENABLED", "not pilot-verified")):
+            detail = ("Topic lessons need an LLM: " + reason
+                      + ". Set LLM_API_KEY, LLM_MODEL, LLM_ENABLED=1, LLM_VERIFIED=1 in backend/.env (see .env.example), then retry.")
+        else:
+            detail = ("Topic lessons need an LLM: " + reason
+                      + ". Please retry; if it keeps failing, share this exact message.")
+        raise HTTPException(503, detail)
     if result["decision"] == "blocked":
         raise HTTPException(422, result.get("reason") or "Topic lesson blocked")
     return result
