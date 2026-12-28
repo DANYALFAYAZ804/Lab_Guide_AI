@@ -43,36 +43,98 @@ def llm_status() -> dict:
     else:
         reason = "LLM_ENABLED != 1"
     return {"usable": usable, "reason": reason, "model": c["model"] or None,
-            "base_url_host": c["base_url"].split("/")[2] if "://" in c["base_url"] else c["base_url"]}
+            "key_configured": c["configured"], "base_url_host": c["base_url"].split("/")[2] if "://" in c["base_url"] else c["base_url"]}
+
+
+def _llm_chat(system: str, user: str, timeout: float = 60, temperature: float = 0.2) -> dict:
+    """One chat-completions call to the configured OpenAI-compatible API.
+    The single transport used by Tier-3 answers, topic-video drafting, and
+    the admin connection test - monkeypatchable in tests."""
+    st = llm_status()
+    if not st["usable"]:
+        return {"ok": False, "reason": st["reason"]}
+    c = llm_config()
+    try:
+        r = httpx.post(
+            f"{c['base_url'].rstrip('/')}/chat/completions",
+            headers={"Authorization": f"Bearer {_env('LLM_API_KEY')}", "Content-Type": "application/json"},
+            json={"model": c["model"], "temperature": temperature,
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": user}]},
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        text = r.json()["choices"][0]["message"]["content"].strip()
+        return {"ok": True, "text": text, "model": c["model"]}
+    except Exception as e:  # provider down/rate-limited -> caller falls back honestly
+        return {"ok": False, "reason": f"LLM provider unavailable: {type(e).__name__}: {e}"[:200]}
 
 
 def llm_general_answer(question: str, language: str) -> dict:
     """Tier-3 general-knowledge answer via any OpenAI-compatible API. Never for
     lab-specific procedure/safety facts - callers label it accordingly."""
-    st = llm_status()
-    if not st["usable"]:
-        return {"ok": False, "reason": st["reason"]}
-    c = llm_config()
     system = (
         "You are LabGuide AI, a university lab teaching assistant. Answer general scientific "
         "concepts only, in simple language, defining technical terms. Never invent lab-specific "
         "procedures, specifications, model numbers, readings or safety requirements. If the "
         "question needs those, say so and advise asking an instructor/lab technician."
     )
-    try:
-        r = httpx.post(
-            f"{c['base_url'].rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {_env('LLM_API_KEY')}", "Content-Type": "application/json"},
-            json={"model": c["model"], "temperature": 0.2,
-                  "messages": [{"role": "system", "content": system},
-                               {"role": "user", "content": f"Language: {language}. Question: {question}"}]},
-            timeout=30,
-        )
-        r.raise_for_status()
-        text = r.json()["choices"][0]["message"]["content"].strip()
-        return {"ok": True, "text": text, "model": c["model"]}
-    except Exception as e:  # provider down/rate-limited -> caller falls back honestly
-        return {"ok": False, "reason": f"LLM provider unavailable: {type(e).__name__}"}
+    return _llm_chat(system, f"Language: {language}. Question: {question}", timeout=30)
+
+
+def llm_draft_scenes(topic: str, language: str, version_type: str = "standard") -> dict:
+    """Draft an 8-scene lesson script for a topic NOT in the approved database.
+
+    Strict rules (enforced again by services.validate_topic_scenes): safety
+    scene first; NO invented model numbers, specifications, readings,
+    prices or expected results - quantities stay generic; defer to the
+    official lab SOP/instructor for anything lab-specific. Output must be
+    pure JSON: {"scenes":[{title,duration,visual,narration,on_screen_text,
+    safety_callout,transition,production_notes} x8]} in the target language
+    (roman-ur = Roman Urdu text)."""
+    st = llm_status()
+    if not st["usable"]:
+        return {"ok": False, "reason": st["reason"]}
+    length_note = {"short": "Keep narration concise (short lesson).",
+                   "long": "Narration may be fuller, add one deeper-dive scene."}.get(version_type, "")
+    system = (
+        "You are LabGuide AI's lesson-script writer for a university lab. Write a safety-first "
+        "educational lesson script about the given topic as strict JSON only - no markdown, no "
+        "explanation outside the JSON. Schema: "
+        '{"scenes":[{"scene":1,"title":"...","duration":"...","visual":"...","narration":"...",'
+        '"on_screen_text":"...","safety_callout":"...","transition":"fade","production_notes":"..."}]} '
+        "with EXACTLY 8 scenes in this order: 1 Safety First, 2 Introduction/purpose, 3 Overview of "
+        "parts/concepts, 4 Working principle, 5 General procedure walkthrough, 6 Common mistakes, "
+        "7 Summary, 8 Review questions. HARD RULES: scene 1 is safety (generic PPE + supervision + "
+        "'follow your official lab SOP and instructor'); never invent model numbers, brands, prices, "
+        "specifications, sensor readings or expected results - keep quantities generic ('a few "
+        "minutes', 'until steady'); never present lab-specific rules as facts; write all text in the "
+        "requested language (roman-ur means Roman Urdu in Latin script). " + length_note)
+    user = f"Topic: {topic}\nLanguage: {language}\nVersion: {version_type}\nReturn only the JSON object."
+    res = _llm_chat(system, user, timeout=180, temperature=0.3)
+    if not res.get("ok"):
+        return res
+    import json
+    import re as _re
+    text = res["text"].strip()
+    text = _re.sub(r"^```(?:json)?|```$", "", text, flags=_re.M).strip()
+    start, end = text.find("{"), text.rfind("}")
+    payload = None
+    if start >= 0 and end > start:
+        try:
+            payload = json.loads(text[start:end + 1])
+        except Exception:
+            payload = None
+    if payload is None and text.startswith("["):
+        try:
+            payload = {"scenes": json.loads(text)}
+        except Exception:
+            payload = None
+    scenes = payload.get("scenes") if isinstance(payload, dict) else None
+    if not isinstance(scenes, list) or not scenes:
+        return {"ok": False, "reason": "LLM returned malformed lesson JSON (no scenes array)",
+                "model": res.get("model")}
+    return {"ok": True, "scenes": scenes, "model": res.get("model")}
 
 
 # ---------------------------------------------------------------- TTS

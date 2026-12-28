@@ -28,7 +28,12 @@ class GUID(TypeDecorator):
 
 # Use native PG UUID type when on PostgreSQL by declaring with variant.
 def guid_col(*args, **kw):
-    return Column(PG_UUID(as_uuid=True).with_variant(GUID(), "sqlite"), *args, default=uuid.uuid4, **kw)
+    # Auto-generate UUIDs ONLY for primary keys. Putting default=uuid4 on
+    # nullable FK columns too makes SQLAlchemy replace an explicit None with
+    # a random UUID (garbage FK; breaks equipment-only lessons on Postgres).
+    if kw.get("primary_key"):
+        kw.setdefault("default", uuid.uuid4)
+    return Column(PG_UUID(as_uuid=True).with_variant(GUID(), "sqlite"), *args, **kw)
 
 
 def now():

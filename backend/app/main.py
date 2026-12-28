@@ -41,7 +41,7 @@ from .qa import run_audit, verify_finding
 from .seed import seed
 from .services import (
     CONFIRM_TECH, GENERAL_LABEL, build_explanation, build_questions, contains_any,
-    create_generation_job, create_script_video, decide_video, detect_language, extract_pdf_text,
+    create_generation_job, create_script_video, create_topic_video, decide_video, detect_language, extract_pdf_text,
     equipment_for_experiment, equipment_out, experiment_out, index_all_published,
     index_document, index_equipment, index_experiment, invalidate_videos_for,
     linked_experiments, log_agent, notify, notify_admins, record_content_version,
@@ -58,7 +58,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     Limits: login attempts, chat messages, generation requests per client IP."""
     LIMITS = [(("/api/auth/login", "/api/auth/register", "/api/auth/forgot-password", "/api/auth/reset-password"), 20, 60),
               (("/api/conversations",), 120, 60),
-              (("/api/videos/generate",), 30, 60)]
+              (("/api/videos/generate", "/api/videos/topic"), 30, 60)]
     def __init__(self, app):
         super().__init__(app)
         self.buckets = defaultdict(deque)
@@ -120,6 +120,12 @@ class MessageIn(BaseModel):
 class DecideIn(BaseModel):
     equipment_code: str
     experiment_code: str | None = None
+    language: str = "en"
+    version_type: str = "standard"
+
+
+class TopicIn(BaseModel):
+    topic: str
     language: str = "en"
     version_type: str = "standard"
 
@@ -579,6 +585,50 @@ def handle_message(db, user, session: ConversationSession, body: MessageIn):
         eq = by_code(db, Equipment, body.equipment_code)
         return equipment_flow(db, session, eq, lang, want_video=wants_video)
 
+    # Video requested for a topic with no DB match -> any-topic lesson flow
+    # (docs/13): approved match wins inside create_topic_video; otherwise an
+    # LLM-drafted, labelled general lesson is created when an LLM is configured.
+    if wants_video:
+        from .services import _topic_from_text
+        topic = _topic_from_text(text)
+        if topic:
+            res = create_topic_video(db, user.id, topic, lang, body.version_type)
+            dec = res.get("decision")
+            if dec == "clarify":
+                return assistant_reply("That topic matches a few approved items — which one did you mean?",
+                                       {"type": "clarify_equipment", "options": res.get("options", [])},
+                                       lang), {"stage": "clarify", "language": lang}
+            if dec == "llm_unavailable":
+                near = db.query(Equipment).filter(Equipment.status == "published").limit(3).all()
+                msg = (f"I couldn't find '{topic}' in the approved lab database, and AI topic lessons are not "
+                       f"enabled yet ({res.get('reason')}). An administrator can enable them by setting "
+                       "LLM_API_KEY + LLM_MODEL with LLM_ENABLED=1 and LLM_VERIFIED=1 in backend/.env. "
+                       f"Closest approved equipment: {', '.join(e.name_en for e in near)}.")
+                return assistant_reply(msg, {"type": "general", "label": GENERAL_LABEL,
+                                             "suggestions": [equipment_out(e) for e in near]},
+                                       lang), {"stage": "general", "language": lang}
+            if dec == "blocked":
+                msg = (f"I couldn't prepare that lesson: {res.get('reason')} {CONFIRM_TECH}")
+                return assistant_reply(msg, {"type": "video_decision", **res}, lang), \
+                    {"stage": "blocked", "language": lang}
+            draft_note = (" (AI-drafted general lesson — labelled unreviewed; follow your official SOP/instructor.)"
+                          if res.get("source") == "llm_draft" else "")
+            if dec == "serve":
+                v = res.get("video") or {}
+                msg = (f"A lesson for '{topic}' already exists in the Video Library "
+                       f"({v.get('language')}, {v.get('version_type')}), so nothing new was generated.{draft_note} Open it below.")
+                return assistant_reply(msg, {"type": "video_decision", **res, "topic": topic}, lang), \
+                    {"stage": "video_served", "language": lang}
+            if res.get("render", {}).get("ok"):
+                msg = (f"I prepared a complete narrated lesson video on '{topic}'"
+                       f"{draft_note} Safety first, then concepts and walkthrough — saved to the Video Library. Open it below.")
+            else:
+                msg = (f"I prepared a complete lesson script + storyboard on '{topic}'{draft_note} "
+                       f"MP4 rendering is unavailable right now ({res.get('render', {}).get('reason') or 'not configured'}), "
+                       "so this is delivered honestly as a script/storyboard record.")
+            return assistant_reply(msg, {"type": "video_decision", **res, "topic": topic}, lang), \
+                {"stage": "script_ready", "language": lang}
+
     # No DB entity - general knowledge path, labelled (docs/02 Part 9).
     # If a pilot-verified LLM is configured, it may answer Tier-3 concepts only;
     # the label + instructor-confirmation advice are always attached.
@@ -720,6 +770,23 @@ def video_generate(body: DecideIn, db: Session = Depends(get_db), user: User = D
     result = create_script_video(db, user.id, eq.id, exp.id if exp else None, body.language, body.version_type)
     if result["decision"] == "blocked_missing_safety":
         raise HTTPException(422, result["reason"])
+    return result
+
+
+@app.post("/api/videos/topic")
+def video_topic(body: TopicIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Any-topic lesson (docs/13): approved-DB match serves the official
+    record; otherwise an LLM-drafted, labelled general lesson is created
+    (or served if already generated). Requires a configured+verified LLM
+    for new topics."""
+    if get_setting(db, "lesson_generation_enabled", True) is False:
+        raise HTTPException(403, "Lesson generation is currently disabled by an administrator.")
+    result = create_topic_video(db, user.id, body.topic, body.language, body.version_type)
+    if result["decision"] == "llm_unavailable":
+        raise HTTPException(503, "Topic lessons need an LLM: " + (result.get("reason") or "not configured")
+                            + ". Set LLM_API_KEY, LLM_MODEL, LLM_ENABLED=1, LLM_VERIFIED=1 in backend/.env (see .env.example), then retry.")
+    if result["decision"] == "blocked":
+        raise HTTPException(422, result.get("reason") or "Topic lesson blocked")
     return result
 
 
@@ -1149,6 +1216,23 @@ def list_jobs(db: Session = Depends(get_db),
 @app.get("/api/providers/status")
 def provider_status(_: User = Depends(current_user)):
     return providers_status()
+
+
+@app.post("/api/admin/providers/llm-test")
+def llm_test(_: User = Depends(require_roles("platform_admin"))):
+    """Live-probe the configured LLM (tiny chat call). Returns ok/model/latency
+    or the honest not-configured reason. Never echoes the key."""
+    import time as _time
+    from . import providers as prov
+    st = prov.llm_status()
+    if not st["usable"]:
+        return {"ok": False, "reason": st["reason"], "status": st}
+    t0 = _time.time()
+    res = prov._llm_chat("You are a connectivity probe.", "Reply with exactly: OK", timeout=30)
+    return {"ok": bool(res.get("ok")), "model": res.get("model") or st["model"],
+            "latency_ms": int((_time.time() - t0) * 1000),
+            "reason": None if res.get("ok") else res.get("reason"),
+            "sample": (res.get("text") or "")[:80] or None}
 
 
 # ---------------------------------------------------------------- admin users / settings / reports
